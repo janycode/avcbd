@@ -1,0 +1,307 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+fn default_download_dir() -> String {
+    let base = dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+        .unwrap_or_else(|| std::env::temp_dir());
+    base.join("AnyVideo").to_string_lossy().to_string()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Settings {
+    pub download_dir: String,
+    /// "none" | "edge" | "chrome" | "firefox"
+    pub browser: String,
+    pub cookies_paste: String,
+    pub concurrency: u32,
+    pub proxy: String,
+    pub yt_dlp_path: String,
+    pub ffmpeg_dir: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_dir: default_download_dir(),
+            browser: "none".into(),
+            cookies_paste: String::new(),
+            concurrency: 2,
+            proxy: String::new(),
+            yt_dlp_path: String::new(),
+            ffmpeg_dir: String::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn has_login_state(&self) -> bool {
+        !self.cookies_paste.trim().is_empty()
+            || (self.browser != "none" && !self.browser.is_empty())
+    }
+
+    pub fn login_mode_text(&self) -> String {
+        if !self.cookies_paste.trim().is_empty() {
+            "粘贴的 Cookie".to_string()
+        } else {
+            match self.browser.as_str() {
+                "edge" => "Microsoft Edge 浏览器登录态".to_string(),
+                "chrome" => "Google Chrome 浏览器登录态".to_string(),
+                "firefox" => "Mozilla Firefox 浏览器登录态".to_string(),
+                _ => "未配置（匿名访问）".to_string(),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Tools {
+    pub yt_dlp: Option<PathBuf>,
+    pub yt_dlp_version: Option<String>,
+    pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
+    /// 包含 ffmpeg.exe 的目录，用于传给 yt-dlp 的 --ffmpeg-location
+    pub bin_dir: Option<PathBuf>,
+    pub ready: bool,
+    pub status: String,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Merging,
+    Done,
+    Failed,
+    Canceled,
+}
+
+impl TaskStatus {
+    pub fn terminal(self) -> bool {
+        matches!(
+            self,
+            TaskStatus::Done | TaskStatus::Failed | TaskStatus::Canceled
+        )
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskStatus::Queued => "排队中",
+            TaskStatus::Running => "下载中",
+            TaskStatus::Merging => "合并中",
+            TaskStatus::Done => "已完成",
+            TaskStatus::Failed => "失败",
+            TaskStatus::Canceled => "已取消",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StreamPlan {
+    pub format_id: String,
+    /// "video" | "audio" | "single"
+    pub role: String,
+    pub est_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub uploader: String,
+    pub site: String,
+    pub variant_label: String,
+    pub format_selector: String,
+    pub height: Option<u32>,
+    pub is_progressive: bool,
+    pub status: TaskStatus,
+    pub progress: f32,
+    pub speed_bps: Option<f64>,
+    pub eta_secs: Option<f64>,
+    pub downloaded: u64,
+    pub total: u64,
+    pub stage_text: String,
+    pub error: Option<String>,
+    pub file_path: Option<String>,
+    pub file_size: Option<u64>,
+    pub out_dir: String,
+    pub out_base: String,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub streams: Vec<StreamPlan>,
+    #[serde(skip)]
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    #[serde(skip)]
+    pub pid: Option<u32>,
+}
+
+impl Default for Task {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            url: String::new(),
+            title: String::new(),
+            uploader: String::new(),
+            site: String::new(),
+            variant_label: String::new(),
+            format_selector: String::new(),
+            height: None,
+            is_progressive: false,
+            status: TaskStatus::Queued,
+            progress: 0.0,
+            speed_bps: None,
+            eta_secs: None,
+            downloaded: 0,
+            total: 0,
+            stage_text: String::new(),
+            error: None,
+            file_path: None,
+            file_size: None,
+            out_dir: String::new(),
+            out_base: String::new(),
+            created_at: 0,
+            finished_at: None,
+            streams: Vec::new(),
+            cancel_flag: None,
+            pid: None,
+        }
+    }
+}
+
+impl Task {
+    pub fn is_terminal(&self) -> bool {
+        self.status.terminal()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Variant {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+    /// yt-dlp 的 -f 选择器，例如 "30080+30280" 或 "22"
+    pub format_selector: String,
+    pub video_format_id: Option<String>,
+    pub audio_format_id: Option<String>,
+    pub progressive: bool,
+    pub height: Option<u32>,
+    pub width: Option<u32>,
+    pub fps: Option<f64>,
+    pub codec_label: String,
+    pub codec_rank: u8,
+    pub dr_rank: u8,
+    pub video_kbps: Option<f64>,
+    pub audio_kbps: Option<f64>,
+    pub video_bytes: Option<u64>,
+    pub audio_bytes: Option<u64>,
+    pub est_bytes: Option<u64>,
+    pub ext: String,
+    pub video_url: Option<String>,
+    pub audio_url: Option<String>,
+    pub video_protocol: Option<String>,
+    pub audio_protocol: Option<String>,
+    pub requires_headers: bool,
+    pub is_manifest: bool,
+}
+
+impl Variant {
+    pub fn res_tag(&self) -> Option<String> {
+        self.height.map(|h| format!("{h}P"))
+    }
+
+    pub fn streams(&self) -> Vec<StreamPlan> {
+        let mut out = Vec::new();
+        if self.progressive {
+            out.push(StreamPlan {
+                format_id: self.video_format_id.clone().unwrap_or_default(),
+                role: "single".into(),
+                est_bytes: self.est_bytes,
+            });
+        } else {
+            if let Some(v) = &self.video_format_id {
+                out.push(StreamPlan {
+                    format_id: v.clone(),
+                    role: "video".into(),
+                    est_bytes: self.video_bytes,
+                });
+            }
+            if let Some(a) = &self.audio_format_id {
+                out.push(StreamPlan {
+                    format_id: a.clone(),
+                    role: "audio".into(),
+                    est_bytes: self.audio_bytes,
+                });
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Analysis {
+    pub url: String,
+    pub webpage_url: String,
+    pub video_id: String,
+    pub title: String,
+    pub uploader: String,
+    pub duration: Option<f64>,
+    pub extractor_key: String,
+    pub site: String,
+    pub thumbnail_url: Option<String>,
+    pub view_count: Option<u64>,
+    pub upload_date: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub variants: Vec<Variant>,
+    pub selected: usize,
+    pub is_bilibili: bool,
+    pub best_height: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    SingleAnalyzed {
+        seq: u64,
+        result: Result<Analysis, String>,
+    },
+    BatchItem {
+        batch_id: u64,
+        index: usize,
+        result: Result<Analysis, String>,
+    },
+    BatchFinished {
+        batch_id: u64,
+    },
+    Thumb {
+        key: String,
+        rgba: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    ThumbFailed {
+        key: String,
+    },
+    ToolsChanged,
+    EngineNotice {
+        text: String,
+        kind: NoticeKind,
+    },
+    TaskFinished {
+        id: u64,
+        title: String,
+        status: TaskStatus,
+        detail: String,
+    },
+}

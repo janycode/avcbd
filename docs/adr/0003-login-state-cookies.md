@@ -1,0 +1,3 @@
+# 0003 登录态只做“浏览器读取 + 粘贴 Cookie”，不做扫码登录
+
+实测示例 B 站视频时发现：直接请求 B 站 Web playurl 接口匿名只返回 480P，而 yt-dlp 的 B 站提取器匿名可以拿到最高 1080P（1080P 高码率 / 4K / HDR / 杜比视界等仍需登录态，部分还需大会员）。为了拿到“最清晰的版本”并覆盖其他必须登录的站点，登录态导入属于核心链路。我们选择在设置中提供两种来源：一是让 yt-dlp 的 `--cookies-from-browser` 读取本机 Edge/Chrome/Firefox 登录态；二是手动粘贴 Cookie 字符串（自动转成 Netscape cookies.txt，也接受原样 cookies.txt）。程序不接触账号密码，也不为单一站点做内置扫码登录（放到 v1.1）。Chrome 新版在 Windows 上的 App-Bound 加密可能导致读取失败，此时粘贴 Cookie 是可靠兜底。
