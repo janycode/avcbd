@@ -21,6 +21,10 @@ pub struct Settings {
     pub proxy: String,
     pub yt_dlp_path: String,
     pub ffmpeg_dir: String,
+    /// 启动时自动检查 Application Update（每天最多一次）
+    pub auto_check_update: bool,
+    /// 上次检查 Application Update 的 Unix 时间戳（秒）
+    pub last_update_check: i64,
 }
 
 impl Default for Settings {
@@ -33,6 +37,8 @@ impl Default for Settings {
             proxy: String::new(),
             yt_dlp_path: String::new(),
             ffmpeg_dir: String::new(),
+            auto_check_update: true,
+            last_update_check: 0,
         }
     }
 }
@@ -263,6 +269,21 @@ pub struct Analysis {
     pub best_height: Option<u32>,
 }
 
+/// GitHub 最新正式 Release 的元信息（Application Update 用）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseInfo {
+    /// 规范化后的 Build Version，如 `0.1.05`
+    pub version: String,
+    /// Release tag，如 `v0.1.05`
+    pub tag: String,
+    pub title: String,
+    pub notes: String,
+    /// 名为 `AnyVideo.exe` 的独立资产下载地址
+    pub exe_url: String,
+    pub exe_size: Option<u64>,
+    pub html_url: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
     Info,
@@ -303,5 +324,16 @@ pub enum Event {
         title: String,
         status: TaskStatus,
         detail: String,
+    },
+    UpdateCheck {
+        silent: bool,
+        result: Result<ReleaseInfo, String>,
+    },
+    UpdateDownloadProgress {
+        done: u64,
+        total: Option<u64>,
+    },
+    UpdateDownloaded {
+        result: Result<(), String>,
     },
 }

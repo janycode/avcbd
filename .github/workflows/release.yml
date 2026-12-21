@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
+      - ".gitignore"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Compute Build Version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $xy = (Get-Content -Raw -LiteralPath VERSION).Trim()
+          if ($xy -notmatch '^\d+\.\d+$') { throw "VERSION must be x.y, got: $xy" }
+          $head = (git rev-parse HEAD).Trim()
+          $tags = @(git tag --list "v$xy.*")
+          $pattern = "^v$([regex]::Escape($xy))\.(\d+)$"
+          $existing = $null
+          $max = 0
+          foreach ($t in $tags) {
+            if ($t -notmatch $pattern) { continue }
+            $n = [int]$Matches[1]
+            if ($n -gt $max) { $max = $n }
+            $target = (git rev-list -n 1 $t).Trim()
+            if ($target -eq $head) { $existing = $t }
+          }
+          if ($existing) {
+            # 同一 commit 至多对应一个 Build Version：重跑 / 手动 dispatch 时复用
+            $ver = $existing.Substring(1)
+          } else {
+            $zz = ($max + 1).ToString('00')
+            $ver = "$xy.$zz"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Build Version: $ver"
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build AnyVideo.exe
+        env:
+          ANYVIDEO_VERSION: ${{ steps.ver.outputs.version }}
+        run: cargo build --release --locked --bin AnyVideo
+
+      - name: Package Green Folder
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $ver = $env:BUILD_VERSION
+
+          $stage = "staging/AnyVideo"
+          $binDir = "$stage/bin"
+          New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+          Copy-Item -LiteralPath "target/release/AnyVideo.exe" -Destination "$stage/AnyVideo.exe" -Force
+
+          $usage = (Get-Content -Raw -Encoding UTF8 -LiteralPath "packaging/使用说明.txt").Replace("{{VERSION}}", $ver)
+          Set-Content -LiteralPath "$stage/使用说明.txt" -Value $usage -Encoding utf8 -NoNewline
+
+          function Get-WithRetry([string]$url, [string]$outFile) {
+            for ($i = 1; $i -le 3; $i++) {
+              try {
+                Invoke-WebRequest -Uri $url -OutFile $outFile -MaximumRedirection 10 -ErrorAction Stop
+                return
+              } catch {
+                if ($i -ge 3) { throw }
+                Write-Host "Download failed ($i/3): $url -> $($_.Exception.Message)"
+                Start-Sleep -Seconds 5
+              }
+            }
+          }
+
+          Get-WithRetry "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe" "$binDir/yt-dlp.exe"
+
+          $ffmpegZip = Join-Path $env:RUNNER_TEMP "ffmpeg-essentials.zip"
+          Get-WithRetry "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" $ffmpegZip
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          Expand-Archive -LiteralPath $ffmpegZip -DestinationPath $extractDir -Force
+          $ffmpeg = Get-ChildItem -Path $extractDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extractDir -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) { throw "FFmpeg archive missing ffmpeg.exe / ffprobe.exe" }
+          Copy-Item -LiteralPath $ffmpeg.FullName -Destination "$binDir/ffmpeg.exe" -Force
+          Copy-Item -LiteralPath $ffprobe.FullName -Destination "$binDir/ffprobe.exe" -Force
+
+          $zipName = "AnyVideo-v$ver-win64.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipName -Force
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          Move-Item -Force -LiteralPath $zipName -Destination "release-assets/$zipName"
+          Copy-Item -LiteralPath "target/release/AnyVideo.exe" -Destination "release-assets/AnyVideo.exe" -Force
+          Get-ChildItem release-assets | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+          BUILD_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $tag = $env:TAG
+
+          git show-ref --verify --quiet "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) {
+            git tag $tag
+            if ($LASTEXITCODE -ne 0) { throw "git tag $tag failed" }
+            git push origin "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "git push tag $tag failed" }
+          } else {
+            Write-Host "Tag $tag already exists; reusing it."
+          }
+
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $zip = "release-assets/AnyVideo-v$($env:BUILD_VERSION)-win64.zip"
+          $exe = "release-assets/AnyVideo.exe"
+          if ($releaseExists) {
+            Write-Host "Release $tag already exists; clobbering assets."
+            gh release upload $tag $zip $exe --clobber
+          } else {
+            gh release create $tag $zip $exe --title "AnyVideo $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "publish release $tag failed" }

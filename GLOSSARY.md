@@ -75,3 +75,17 @@ _Avoid_: 匿名限制、未登录降级
 **Green Folder**:
 交付形态：`dist\AnyVideo\` 文件夹，含 `AnyVideo.exe` 与 `bin\` 下的 Managed Engine，解压双击即用，不提供安装包。
 _Avoid_: 安装版、安装包、portable zip
+
+### 发布与更新
+
+**Build Version**:
+形如 `x.y.zz` 的纯数字版本号（`zz` 两位补零，如 `0.1.01`）；`x.y` 由人决定何时升级，`zz` 随每次发布递增。它是 Release tag、界面与元信息展示的唯一版本口径。
+_Avoid_: 语义化版本、Cargo 版本、v 号
+
+**Release**:
+以 `v<Build Version>` 为 tag 的 GitHub 正式版本，附带完整绿色版压缩包与供 Application Update 使用的独立 `AnyVideo.exe`。
+_Avoid_: 版本包、安装包、发布包
+
+**Application Update**:
+把已安装的 `AnyVideo.exe` 升级到最新 Release 的动作；只替换程序本体，不触碰 Managed Engine，与 yt-dlp 引擎更新是两件事。
+_Avoid_: 自动更新、软件更新（不区分引擎时）、程序升级

@@ -1,0 +1,3 @@
+# 0007 推送 main 自动发布，Build Version 由 VERSION 与 tag 推导
+
+每次推送 `main`（纯文档改动通过 `paths-ignore` 跳过，另留 `workflow_dispatch` 手动触发）由 GitHub Actions 自动测试、构建并发布 GitHub Release：仓库根 `VERSION` 文件只写 `x.y`（升级 `y` 由人决定），`zz` 在 CI 中取已有 `vX.Y.*` tag 的最大值加一并两位补零（`0.1.01` 起，超 99 自然变三位），tag 为 `v<Build Version>`，Release 附完整绿色版 `AnyVideo-v<Build Version>-win64.zip` 与独立的 `AnyVideo.exe`（供 Application Update 只下本体），说明由 GitHub 自动生成。测试与构建都成功后才打 tag、建 Release；同一 commit 至多对应一个 Build Version（重跑或手动 dispatch 复用已有 tag 并覆盖资产），要发新号必须推新提交。之所以不回写版本提交、也不用 run_number，是为了避免提交循环、让版本号连续且可幂等重跑；展示版本与 exe 元信息由构建注入，`Cargo.toml` 保持合法 semver。

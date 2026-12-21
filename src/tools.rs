@@ -11,7 +11,7 @@ use std::time::Duration;
 
 const YTDLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const FFMPEG_ZIP_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
-const USER_AGENT: &str = "AnyVideo/0.1 (Windows; Rust)";
+const USER_AGENT: &str = crate::version::USER_AGENT;
 
 /// 定位 Managed Engine（不下载）：手动路径 > exe 同级 bin > 自动目录 bin
 pub fn locate_tools(settings: &Settings) -> Tools {

@@ -1,0 +1,3 @@
+# 0008 Application Update 只替换 exe 的显式更新
+
+Application Update 与 Managed Engine 的 yt-dlp 更新是两件事：本体更新只面向最新的正式 Release。程序启动后后台静默检查（每天最多一次，失败不打扰），设置页「软件更新」卡片支持手动检查；发现新版本只做提示，由用户点「下载并安装」后才下载独立的 `AnyVideo.exe`，校验长度与 PE 头后写入同目录 `.new`，退出当前进程，由临时 PowerShell 脚本等待 PID 结束、把旧 exe 改名 `.old`、把 `.new` 改名 `AnyVideo.exe` 并启动新版；替换失败则还原 `.old` 并重启旧版，新版成功启动后清理 `.old`。只替换 `AnyVideo.exe`，不碰 `bin\` 引擎、`使用说明.txt` 与 `%LOCALAPPDATA%\AnyVideo\` 数据；有进行中的下载任务时禁止更新；开发构建不启用自动检查与安装。不采用静默自动安装或随包分发独立更新器，是因为 Windows 无法覆盖正在运行的 exe，且不应在用户不知情时重启打断下载；只下载独立 exe 也避免每次更新重复拉取约 230MB 的引擎。

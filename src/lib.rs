@@ -9,5 +9,7 @@ pub mod store;
 pub mod theme;
 pub mod thunder;
 pub mod tools;
+pub mod update;
 pub mod util;
 pub mod variants;
+pub mod version;

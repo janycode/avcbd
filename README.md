@@ -2,7 +2,7 @@
 
 > **A**ny **V**ideo **C**an **B**e **D**ownloaded —— 基于 Rust 开发的 Windows 桌面软件：粘贴一个视频链接，识别视频信息与画质档位（默认选中最高画质），一键下载到本地，或转换为迅雷可下载的 `thunder://` 链接。
 
-- 发布形态：绿色版文件夹 `dist\AnyVideo\`（`AnyVideo.exe` + `bin\` 引擎），由本地打包或 Releases 提供，双击 `AnyVideo.exe` 即用，无需安装。
+- 发布形态：绿色版文件夹 `dist\AnyVideo\`（`AnyVideo.exe` + `bin\` 引擎），双击 `AnyVideo.exe` 即用，无需安装。推送到 `main` 后由 GitHub Actions 自动测试、打包并发布 Release（Build Version `x.y.zz`，附完整绿色版 zip 与独立 `AnyVideo.exe`）。
 - 仓库只提交源码与资源：`target/`、`dist/`（含上百 MB 的 FFmpeg / yt-dlp 二进制）不入库；按下方「开发与构建」可一键还原完整绿色版。
 - 设计约定与术语：见 [`GLOSSARY.md`](GLOSSARY.md) 与 [`docs/adr/`](docs/adr)。
 
@@ -62,6 +62,7 @@ YouTube（含 clip）、TikTok、X（Twitter）、Instagram、Facebook、Reddit�
 - **登录态（Login State）**：设置中可选「从浏览器读取登录态（Edge / Chrome / Firefox）」或「粘贴 Cookie 字符串 / Netscape cookies.txt」；未配置时对 B 站展示 Anonymous Limit 提示（匿名一般最高 1080P，1080P 高码率 / 4K / HDR / 杜比视界等需登录态，部分还需大会员）。
 - **下载历史**：完成 / 失败 / 取消的任务持久化，重启后仍可查看与打开文件。
 - **托管引擎（Managed Engine）**：程序自动定位 `bin/yt-dlp.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`；缺失时自动补下载；设置中可一键更新 yt-dlp、重新检测、手动指定路径。
+- **软件本体更新（Application Update）**：启动时每天自动检查一次 GitHub 最新 Release（可关闭），也可在「设置 → 软件更新」手动检查；发现新版本后由用户确认下载独立 `AnyVideo.exe`，校验后自动替换并重启，失败自动回滚。只替换程序本体，不动 `bin\` 引擎与用户数据。
 - **设置页支持站点小字**：在「设置 → 支持的视频网站」中以小字列出国内 / 海外 / 通用清单与数量说明。
 - **可读错误提示**：不支持链接、需要登录、网络 / 代理、档位不可用、视频不存在、浏览器 Cookie 读取失败等都会转换为中文说明。
 
@@ -103,6 +104,7 @@ dist\AnyVideo\
 | 并发下载数 | 1–4，默认 2 |
 | 代理 | 如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`，留空直连 |
 | 下载引擎 | 查看 yt-dlp 版本与 FFmpeg 状态；检查 yt-dlp 更新；重新检测；打开工具目录；高级：手动指定 yt-dlp.exe / FFmpeg 目录 |
+| 软件更新 | 查看当前 Build Version；手动检查新版本并「下载并安装」（只替换 `AnyVideo.exe`，需无进行中的下载任务）；开关「启动时自动检查更新（每天最多一次）」；开发构建不启用自动检查与一键安装 |
 | 支持的视频网站 | 小字列出当前引擎内置的国内 / 海外 / 通用清单与数量、边界说明 |
 
 数据目录：`%LOCALAPPDATA%\AnyVideo\`（`settings.json` 设置、`history.json` 下载历史、`cookies.txt` 临时 Cookie、`bin\` 自动补下载的引擎）。凭据只保存在本机，不会上传。
@@ -119,21 +121,26 @@ dist\AnyVideo\
 ## 架构与扩展
 
 ```
+VERSION             仓库根版本文件：只写 x.y（如 0.1），zz 由 CI 按已有 tag 推导
+.github/workflows/release.yml  推送 main（忽略纯文档）或手动触发：测试 → 构建 → 打包 → 发布 Release
+packaging/使用说明.txt          使用说明模板，CI 打包时把 {{VERSION}} 替换为 Build Version
 assets/
 ├── icon.png         1024×1024 Logo 母版（透明底圆角方形）
 ├── icon-256.png     256×256，运行时窗口图标（include_bytes!）
 └── icon.ico         多尺寸图标（16/24/32/48/64/128/256）
-build.rs             用 winresource 把 icon.ico 作为 PE 图标资源与版本信息链入 AnyVideo.exe
+build.rs             把 icon.ico 作为 PE 图标资源链入 AnyVideo.exe，并按 VERSION / ANYVIDEO_VERSION 注入展示版本与文件版本信息
 src/
 ├── main.rs         AnyVideo.exe 入口（eframe/egui 窗口 + 运行时窗口图标）
-├── app.rs          UI 状态机：解析流程、预览卡、批量队列、任务列表、设置页（含支持站点小字）、事件循环
+├── app.rs          UI 状态机：解析流程、预览卡、批量队列、任务列表、设置页（含软件更新卡片）、事件循环
 ├── theme.rs        配色、字体（系统微软雅黑 + 粗体）、样式与按钮/卡片组件
-├── models.rs       领域模型：Settings / Tools / Variant / Analysis / Task / StreamPlan / Event
+├── models.rs       领域模型：Settings / Tools / Variant / Analysis / Task / StreamPlan / ReleaseInfo / Event
 ├── variants.rs     yt-dlp formats → Variant 列表、Best Variant 排序、去重、大小估算、标签
 ├── thunder.rs      Thunder Link 编码/解码、Variant → 链接、风险说明、导出文本
 ├── engine.rs       yt-dlp 子进程：解析（-J）、下载（进度模板逐行解析）、合并、取消、错误翻译
 ├── extractor.rs    Extractor trait + ExtractorRegistry + YtDlpExtractor（默认实现）
 ├── tools.rs        Managed Engine 定位、版本探测、缺失自动补下载、yt-dlp 更新
+├── update.rs       Application Update：检查最新 Release、下载独立 AnyVideo.exe、PE 校验、PowerShell 自替换与回滚
+├── version.rs      Build Version（x.y.zz）解析/比较，当前构建版本与是否正式构建
 ├── cookies.rs      Login State → cookies.txt（Cookie 字符串自动转 Netscape 格式）
 ├── store.rs        Download Task 存储 + 下载历史持久化（最多保留 60 条终态）
 ├── sites.rs        支持站点简表（设置页小字与 README 共用口径）
@@ -145,7 +152,7 @@ src/
 ### Logo 与图标（窗口 / 任务栏 / 任务管理器）
 
 - Logo 设计：青蓝→靛蓝渐变的圆角方形底，中央是「播放三角形 + 向下下载箭头 + 底座横条」融为一体的白色符号，16px 下仍可辨认。
-- **exe 图标资源**：`build.rs` 调用 `winresource` 把 `assets/icon.ico`（7 个尺寸）编译进 PE 资源，并写入 `ProductName=AnyVideo`、`FileVersion=0.1.0.0` 等版本信息。资源管理器、任务栏固定 / 分组、**任务管理器运行中进程的图标**都读取这一资源。
+- **exe 图标资源**：`build.rs` 调用 `winresource` 把 `assets/icon.ico`（7 个尺寸）编译进 PE 资源，并写入 `ProductName=AnyVideo`、`ProductVersion` / `FileVersion`（来自 `VERSION` 与 CI 注入的 `ANYVIDEO_VERSION`，如 `0.1.01` → `FileVersion 0.1.1.0`）等版本信息。资源管理器、任务栏固定 / 分组、**任务管理器运行中进程的图标**都读取这一资源。
 - **运行时窗口图标**：`src/main.rs` 通过 `ViewportBuilder::with_icon(...)` 载入 `assets/icon-256.png`，覆盖窗口左上角、任务栏与 Alt-Tab 的图标。
 - 修改 Logo 时替换 `assets/` 三个文件后重新 `cargo build --release` 即可。
 
@@ -182,18 +189,21 @@ registry.register(Box::new(MySiteExtractor));
 ## 开发与构建
 
 ```powershell
-cargo test                 # 19 个单元测试：Variant 排序、Thunder、Cookie、错误映射、进度解析等
-cargo run --bin AnyVideo   # 调试运行 GUI（带控制台，便于看日志）
+cargo test                 # 27 个单元测试：Variant 排序、Thunder、Cookie、错误映射、进度解析、Build Version、Release 解析、自替换脚本等
+cargo run --bin AnyVideo   # 调试运行 GUI（带控制台，便于看日志；显示 0.1.00-dev，不启用自动更新）
 cargo run --bin avcli -- analyze "https://www.bilibili.com/video/BV1VxU8zmEXE/"
 cargo run --bin avcli -- download "<url>" "30080+30280" ".\out" --base "demo [1080P]"
-cargo build --release --bin AnyVideo   # 产物 target\release\AnyVideo.exe
+cargo build --release --bin AnyVideo   # 本地产物 target\release\AnyVideo.exe（未注入版本时显示 0.1.00-dev）
+$env:ANYVIDEO_VERSION = "0.1.01"; cargo build --release --locked --bin AnyVideo   # 模拟正式构建：写入 0.1.01 版本信息
 ```
 
-打包绿色版（`dist\` 不入库，本地生成）：
+### 版本号与自动发布（GitHub Actions）
 
-1. 把 `target\release\AnyVideo.exe` 复制到 `dist\AnyVideo\AnyVideo.exe`。
-2. 在 `dist\AnyVideo\bin\` 下准备好 `yt-dlp.exe`、`ffmpeg.exe`、`ffprobe.exe`（可从 yt-dlp 与 GyanD/codexffmpeg 的 Releases 获取；缺失时程序首次启动也会自动补下载）。
-3. 把 `dist\AnyVideo\` 压缩为 zip 上传到 GitHub Releases 即可分发。
+- `VERSION` 只写 `x.y`；`zz` 由 `.github/workflows/release.yml` 取已有 `vX.Y.*` tag 最大值 + 1 并两位补零（首版 `0.1.01`，超 99 自然变三位）。升级 `y` 改 `VERSION` 即可。
+- 推送到 `main` 自动触发（纯文档改动 `**.md`、`docs/**`、`LICENSE`、`.gitignore` 经 `paths-ignore` 跳过；也可手动 `workflow_dispatch`）。
+- 流程：`cargo test --locked` → `cargo build --release --locked --bin AnyVideo` → 现场拉取最新 yt-dlp 与 FFmpeg essentials → 打包 `AnyVideo-v<x.y.zz>-win64.zip`（解压得到 `AnyVideo\` 目录，含 `使用说明.txt`）→ 打 tag `v<x.y.zz>` → 创建 Release（标题 `AnyVideo v<x.y.zz>`，自动生成说明），同时附独立资产 `AnyVideo.exe` 供 Application Update 使用。
+- 同一 commit 至多对应一个 Build Version：测试或构建失败不留 tag；重跑或对已发布 commit 手动 dispatch 会复用已有版本并覆盖资产；要发新号请推新提交。
+- 本地手工打包绿色版仍可按需操作：复制 `target\release\AnyVideo.exe` 到 `dist\AnyVideo\`，在 `bin\` 放好 `yt-dlp.exe`、`ffmpeg.exe`、`ffprobe.exe`，把 `packaging/使用说明.txt` 的 `{{VERSION}}` 替换为版本号后保存为 `dist\AnyVideo\使用说明.txt`。
 
 ## v1.1 规划（未包含在本版）
 

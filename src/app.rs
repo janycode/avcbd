@@ -6,7 +6,9 @@ use crate::store::TaskStore;
 use crate::theme::{self, *};
 use crate::thunder;
 use crate::tools as tools_mod;
+use crate::update as update_mod;
 use crate::util::*;
+use crate::version;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
 };
@@ -22,6 +24,16 @@ use std::time::{Duration, Instant};
 enum Page {
     Download,
     Settings,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Failed(String),
 }
 
 struct Toast {
@@ -82,6 +94,11 @@ pub struct AnyVideoApp {
     toasts: Vec<Toast>,
     /// 长期持有的剪贴板句柄：arboard 在 Windows 上使用延迟渲染，必须保持实例存活剪贴板内容才有效
     clipboard: Option<arboard::Clipboard>,
+
+    update_phase: UpdatePhase,
+    update_release: Option<ReleaseInfo>,
+    update_progress: (u64, Option<u64>),
+    update_error: Option<String>,
 }
 
 impl AnyVideoApp {
@@ -115,8 +132,14 @@ impl AnyVideoApp {
             thumb_key: None,
             toasts: Vec::new(),
             clipboard: arboard::Clipboard::new().ok(),
+            update_phase: UpdatePhase::Idle,
+            update_release: None,
+            update_progress: (0, None),
+            update_error: None,
         };
+        update_mod::cleanup_leftovers();
         app.spawn_init_tools(&cc.egui_ctx);
+        app.maybe_auto_check_update(&cc.egui_ctx);
         app
     }
 
@@ -153,6 +176,82 @@ impl AnyVideoApp {
         thread::spawn(move || {
             let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx2.request_repaint());
             tools_mod::update_yt_dlp(shared, tx, on_change);
+        });
+    }
+
+    // ====================== Application Update ======================
+
+    /// 启动时后台静默检查：仅正式构建、开启自动检查且距上次检查满 24 小时
+    fn maybe_auto_check_update(&mut self, ctx: &egui::Context) {
+        if !version::IS_RELEASE_BUILD || !self.settings.auto_check_update {
+            return;
+        }
+        if now_ts() - self.settings.last_update_check < update_mod::DAILY_CHECK_SECS {
+            return;
+        }
+        self.spawn_update_check(ctx, true);
+    }
+
+    fn spawn_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading
+        ) {
+            return;
+        }
+        self.update_phase = UpdatePhase::Checking;
+        self.update_error = None;
+        self.settings.last_update_check = now_ts();
+        self.persist_settings();
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        let proxy = self.settings.proxy.clone();
+        thread::spawn(move || {
+            let result = update_mod::fetch_latest_release(&proxy);
+            let _ = tx.send(Event::UpdateCheck { silent, result });
+            ctx2.request_repaint();
+        });
+    }
+
+    fn spawn_update_download(&mut self, ctx: &egui::Context) {
+        let Some(release) = self.update_release.clone() else {
+            return;
+        };
+        if !version::IS_RELEASE_BUILD {
+            self.toast(
+                "开发构建不提供一键安装，请前往 Release 页面手动下载",
+                NoticeKind::Info,
+            );
+            return;
+        }
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading
+        ) {
+            return;
+        }
+        let active = self.store.lock().map(|s| s.active_count()).unwrap_or(0);
+        if active > 0 {
+            self.toast(
+                format!("有 {active} 个下载任务正在进行，请等待完成或取消后再更新"),
+                NoticeKind::Error,
+            );
+            return;
+        }
+        self.update_phase = UpdatePhase::Downloading;
+        self.update_error = None;
+        self.update_progress = (0, None);
+        let tx = self.tx.clone();
+        let ctx2 = ctx.clone();
+        let proxy = self.settings.proxy.clone();
+        thread::spawn(move || {
+            let result = update_mod::download_update_asset(&proxy, &release, &|done, total| {
+                let _ = tx.send(Event::UpdateDownloadProgress { done, total });
+                ctx2.request_repaint();
+            })
+            .map(|_| ());
+            let _ = tx.send(Event::UpdateDownloaded { result });
+            ctx2.request_repaint();
         });
     }
 
@@ -248,6 +347,56 @@ impl AnyVideoApp {
                         self.toast(format!("已取消：{title}"), NoticeKind::Info)
                     }
                     _ => {}
+                },
+                Event::UpdateCheck { silent, result } => match result {
+                    Ok(rel) => {
+                        if version::is_newer_available(version::BUILD_VERSION, &rel.version) {
+                            self.update_phase = UpdatePhase::Available;
+                            self.update_error = None;
+                            self.update_release = Some(rel.clone());
+                            self.toast(
+                                format!(
+                                    "发现新版本 v{}，请到「设置 → 软件更新」更新",
+                                    rel.version
+                                ),
+                                NoticeKind::Info,
+                            );
+                        } else {
+                            self.update_phase = UpdatePhase::UpToDate;
+                            if !silent {
+                                self.toast(
+                                    format!("当前已是最新版本 v{}", version::BUILD_VERSION),
+                                    NoticeKind::Success,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if silent {
+                            self.update_phase = UpdatePhase::Idle;
+                        } else {
+                            self.toast(format!("检查更新失败：{e}"), NoticeKind::Error);
+                            self.update_phase = UpdatePhase::Failed(e);
+                        }
+                    }
+                },
+                Event::UpdateDownloadProgress { done, total } => {
+                    self.update_progress = (done, total);
+                }
+                Event::UpdateDownloaded { result } => match result {
+                    Ok(_) => match update_mod::launch_installer() {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => {
+                            self.update_phase = UpdatePhase::Available;
+                            self.update_error = Some(e.clone());
+                            self.toast(format!("安装更新失败：{e}"), NoticeKind::Error);
+                        }
+                    },
+                    Err(e) => {
+                        self.update_phase = UpdatePhase::Available;
+                        self.update_error = Some(e.clone());
+                        self.toast(e, NoticeKind::Error);
+                    }
                 },
             }
         }
@@ -1405,6 +1554,8 @@ impl AnyVideoApp {
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let mut changed = false;
+        let mut check_update = false;
+        let mut install_update = false;
 
         // 下载位置
         theme::card(ui, |ui| {
@@ -1784,6 +1935,205 @@ impl AnyVideoApp {
         });
         ui.add_space(12.0);
 
+        // 软件更新（Application Update）
+        ui.add_space(12.0);
+        let update_phase = self.update_phase.clone();
+        let update_busy = matches!(
+            update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading
+        );
+        theme::card(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new("软件更新")
+                    .font(bold(16.0))
+                    .color(Color32::WHITE),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new("本体更新（Application Update）只替换 AnyVideo.exe，不触碰 bin 引擎、使用说明与下载数据；引擎更新请使用上方「下载引擎」。")
+                        .size(12.5)
+                        .color(MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if version::IS_RELEASE_BUILD {
+                    theme::pill(
+                        ui,
+                        &format!("当前版本 v{}", version::BUILD_VERSION),
+                        ACCENT,
+                        ACCENT_SOFT,
+                    );
+                } else {
+                    theme::pill(ui, "开发构建", WARN, WARN_SOFT);
+                    ui.label(
+                        RichText::new(version::BUILD_VERSION)
+                            .size(13.0)
+                            .color(TEXT),
+                    );
+                }
+                match &update_phase {
+                    UpdatePhase::Idle => {
+                        ui.label(RichText::new("尚未检查更新").size(12.5).color(MUTED));
+                    }
+                    UpdatePhase::Checking => {
+                        ui.spinner();
+                        ui.label(RichText::new("正在检查更新…").size(12.5).color(WARN));
+                    }
+                    UpdatePhase::UpToDate => {
+                        ui.label(
+                            RichText::new("当前已是最新版本")
+                                .size(12.5)
+                                .color(SUCCESS),
+                        );
+                    }
+                    UpdatePhase::Available => {
+                        if let Some(rel) = &self.update_release {
+                            ui.label(
+                                RichText::new(format!("发现新版本 v{}", rel.version))
+                                    .size(13.0)
+                                    .color(ACCENT),
+                            );
+                        }
+                    }
+                    UpdatePhase::Downloading => {
+                        ui.spinner();
+                        ui.label(RichText::new("正在下载新版本…").size(12.5).color(WARN));
+                    }
+                    UpdatePhase::Failed(e) => {
+                        ui.label(
+                            RichText::new(format!("检查失败：{e}"))
+                                .size(12.5)
+                                .color(DANGER),
+                        );
+                    }
+                }
+            });
+
+            if update_phase == UpdatePhase::Available {
+                if let Some(rel) = self.update_release.clone() {
+                    if let Some(err) = &self.update_error {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(err).size(12.5).color(DANGER),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !rel.notes.trim().is_empty() {
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(INPUT_BG)
+                            .stroke(Stroke::new(1.0_f32, BORDER))
+                            .corner_radius(8)
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("update_notes_scroll")
+                                    .max_height(140.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(rel.notes.trim())
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if theme::primary_button(
+                            ui,
+                            &format!("下载并安装 v{}", rel.version),
+                            version::IS_RELEASE_BUILD,
+                        )
+                        .clicked()
+                        {
+                            install_update = true;
+                        }
+                        if !version::IS_RELEASE_BUILD {
+                            ui.label(
+                                RichText::new("开发构建不提供一键安装，请前往 Release 页面手动下载")
+                                    .size(12.0)
+                                    .color(FAINT),
+                            );
+                        }
+                    });
+                }
+            } else if update_phase == UpdatePhase::Downloading {
+                if let Some(rel) = &self.update_release {
+                    let (done, total) = self.update_progress;
+                    let frac = total
+                        .map(|t| {
+                            if t > 0 {
+                                (done as f32 / t as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    let detail = match total {
+                        Some(t) => format!(
+                            "正在下载 v{}：{} / {}",
+                            rel.version,
+                            human_bytes(done as f64),
+                            human_bytes(t as f64)
+                        ),
+                        None => format!("正在下载 v{}：{}", rel.version, human_bytes(done as f64)),
+                    };
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(detail).size(12.5).color(WARN));
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(420.0)
+                            .show_percentage(),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("下载完成后会自动退出、替换 AnyVideo.exe 并重新启动。")
+                            .size(12.0)
+                            .color(FAINT),
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if theme::secondary_button(ui, "检查更新", !update_busy).clicked() {
+                    check_update = true;
+                }
+                let mut auto = self.settings.auto_check_update;
+                let resp = ui.add_enabled(
+                    version::IS_RELEASE_BUILD,
+                    egui::Checkbox::new(
+                        &mut auto,
+                        RichText::new("启动时自动检查更新（每天最多一次）")
+                            .size(12.5)
+                            .color(MUTED),
+                    ),
+                );
+                if resp.changed() {
+                    self.settings.auto_check_update = auto;
+                    changed = true;
+                }
+                if !version::IS_RELEASE_BUILD {
+                    ui.label(
+                        RichText::new("仅正式发布构建启用自动检查与一键安装")
+                            .size(11.5)
+                            .color(FAINT),
+                    );
+                }
+            });
+        });
+        ui.add_space(12.0);
+
         // 关于
         theme::card(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -1792,7 +2142,7 @@ impl AnyVideoApp {
             ui.label(
                 RichText::new(format!(
                     "AnyVideo {}  ·  基于 Rust + egui  ·  托管引擎 yt-dlp / FFmpeg",
-                    env!("CARGO_PKG_VERSION")
+                    version::BUILD_VERSION
                 ))
                 .size(13.0)
                 .color(TEXT),
@@ -1826,6 +2176,12 @@ impl AnyVideoApp {
         }
         if update {
             self.spawn_update_ytdlp(ctx);
+        }
+        if check_update {
+            self.spawn_update_check(ctx, false);
+        }
+        if install_update {
+            self.spawn_update_download(ctx);
         }
     }
 
