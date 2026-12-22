@@ -3,6 +3,11 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+/// 并发下载数下限
+pub const CONCURRENCY_MIN: u32 = 1;
+/// 并发下载数上限
+pub const CONCURRENCY_MAX: u32 = 10;
+
 fn default_download_dir() -> String {
     let base = dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
@@ -44,6 +49,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// 生效的并发下载数：配置文件里越界或非法（0）的值收拢到允许范围
+    pub fn effective_concurrency(&self) -> u32 {
+        self.concurrency.clamp(CONCURRENCY_MIN, CONCURRENCY_MAX)
+    }
+
     pub fn has_login_state(&self) -> bool {
         !self.cookies_paste.trim().is_empty()
             || (self.browser != "none" && !self.browser.is_empty())
@@ -342,4 +352,23 @@ pub enum Event {
     UpdateDownloaded {
         result: Result<(), String>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_concurrency_defaults_and_clamps() {
+        let mut s = Settings::default();
+        assert_eq!(s.effective_concurrency(), 2);
+        for n in CONCURRENCY_MIN..=CONCURRENCY_MAX {
+            s.concurrency = n;
+            assert_eq!(s.effective_concurrency(), n);
+        }
+        s.concurrency = 0;
+        assert_eq!(s.effective_concurrency(), CONCURRENCY_MIN);
+        s.concurrency = CONCURRENCY_MAX + 5;
+        assert_eq!(s.effective_concurrency(), CONCURRENCY_MAX);
+    }
 }

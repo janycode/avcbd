@@ -887,7 +887,7 @@ impl AnyVideoApp {
             return;
         }
         let settings = self.settings.clone();
-        let max = settings.concurrency.clamp(1, 4) as usize;
+        let max = settings.effective_concurrency() as usize;
         let mut jobs: Vec<DownloadJob> = Vec::new();
         {
             let mut store = self.store.lock().unwrap();
@@ -1169,6 +1169,18 @@ impl AnyVideoApp {
                 }
                 let (s_text, s_fg, s_bg) = self.session_pill();
                 theme::pill(ui, &s_text, s_fg, s_bg);
+                let running = self.store.lock().unwrap().running_count();
+                let (dl_fg, dl_bg) = if running > 0 {
+                    (ACCENT, ACCENT_SOFT)
+                } else {
+                    (MUTED, CARD_2)
+                };
+                let dl_text = format!(
+                    "正在下载({}/{})",
+                    running,
+                    self.settings.effective_concurrency()
+                );
+                theme::pill(ui, &dl_text, dl_fg, dl_bg);
             });
         });
     }
@@ -2227,12 +2239,12 @@ impl AnyVideoApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("并发下载数").size(13.5).color(TEXT));
-                let mut conc = self.settings.concurrency.clamp(1, 4);
+                let mut conc = self.settings.effective_concurrency();
                 egui::ComboBox::from_id_salt("conc_combo")
                     .width(90.0)
                     .selected_text(format!("{conc} 个"))
                     .show_ui(ui, |ui| {
-                        for n in 1..=4u32 {
+                        for n in CONCURRENCY_MIN..=CONCURRENCY_MAX {
                             ui.selectable_value(&mut conc, n, format!("{n} 个"));
                         }
                     });
@@ -2241,7 +2253,7 @@ impl AnyVideoApp {
                     changed = true;
                 }
                 ui.label(
-                    RichText::new("同时进行的下载任务数量（批量下载时生效）")
+                    RichText::new("同时进行的下载任务数量（1–10，批量下载时生效）")
                         .size(12.0)
                         .color(FAINT),
                 );
