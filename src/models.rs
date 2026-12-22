@@ -203,6 +203,8 @@ pub struct Variant {
     pub dr_rank: u8,
     pub video_kbps: Option<f64>,
     pub audio_kbps: Option<f64>,
+    /// 最佳音频流的编码标签（如 AAC / Opus），Progressive Variant 为 None
+    pub audio_codec_label: Option<String>,
     pub video_bytes: Option<u64>,
     pub audio_bytes: Option<u64>,
     pub est_bytes: Option<u64>,
@@ -267,6 +269,8 @@ pub struct Analysis {
     pub selected: usize,
     pub is_bilibili: bool,
     pub best_height: Option<u32>,
+    /// 解析成功时仍需提示给用户的补充说明（如 B 站番剧仅拿到试看片段）
+    pub notice: Option<String>,
 }
 
 /// GitHub 最新正式 Release 的元信息（Application Update 用）
@@ -315,6 +319,8 @@ pub enum Event {
         key: String,
     },
     ToolsChanged,
+    SessionChecked(Box<crate::session::SessionStatus>),
+    AutoProbeDone(Box<crate::session::ProbeReport>),
     EngineNotice {
         text: String,
         kind: NoticeKind,

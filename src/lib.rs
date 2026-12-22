@@ -1,8 +1,10 @@
 pub mod app;
+pub mod cdp;
 pub mod cookies;
 pub mod engine;
 pub mod extractor;
 pub mod models;
+pub mod session;
 pub mod settings;
 pub mod sites;
 pub mod store;

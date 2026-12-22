@@ -5,13 +5,15 @@
 //!   avcli analyze <url> [--browser edge|chrome|firefox] [--cookie "SESSDATA=..."] [--proxy URL]
 //!   avcli download <url> <format_selector> <out_dir> [--base name] [--browser ...] [--cookie ...]
 
+use anyvideo::cdp;
 use anyvideo::engine::{self, DownloadJob};
 use anyvideo::extractor::{ExtractContext, ExtractorRegistry};
 use anyvideo::models::{Settings, StreamPlan, Task, TaskStatus, Tools};
+use anyvideo::session::{self as session_mod, LoginState};
 use anyvideo::store::TaskStore;
 use anyvideo::tools as tools_mod;
 use anyvideo::util;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,7 +21,7 @@ use std::time::Duration;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("用法: avcli tools | analyze <url> [--browser b] [--cookie c] [--proxy p] | download <url> <selector> <out_dir> [--base name] [--browser b] [--cookie c] [--proxy p]");
+        eprintln!("用法: avcli tools | session [--browser b] [--cookie c] [--proxy p] | analyze <url> [--browser b] [--cookie c] [--proxy p] | download <url> <selector> <out_dir> [--base name] [--browser b] [--cookie c] [--proxy p]");
         std::process::exit(2);
     }
     let cmd = args[0].as_str();
@@ -69,6 +71,60 @@ fn main() {
             println!("ffprobe  = {:?}", tools.ffprobe);
             println!("ready    = {}", tools.ready);
         }
+        "session" => {
+            let status = session_mod::run_check(&settings, &tools, &data_dir);
+            println!("浏览器：");
+            for b in &status.browsers {
+                println!(
+                    "  - {} 已安装={} 运行中={}",
+                    b.label, b.installed, b.running
+                );
+            }
+            let acc = &status.bilibili;
+            println!("站点：{}  登录态来源：{}", acc.site, acc.source);
+            match &acc.login {
+                LoginState::LoggedIn { uname } => println!("登录：已登录（{uname}）"),
+                LoginState::NotLoggedIn => println!("登录：未登录（匿名）"),
+                LoginState::Unknown(reason) => println!("登录：无法检测（{reason}）"),
+                LoginState::Checking => println!("登录：检测中"),
+            }
+            println!(
+                "会员：{}",
+                acc.vip_label.as_deref().unwrap_or("无（非大会员）")
+            );
+            if !acc.detail.is_empty() {
+                println!("说明：{}", acc.detail);
+            }
+        }
+        "cdp" => {
+            // 调试：读取指定用户数据目录的 DevToolsActivePort，经本地 CDP 端口取 Cookie（不打印 Cookie 值）
+            let Some(dir) = pos.first() else {
+                eprintln!("缺少 user_data_dir");
+                std::process::exit(2);
+            };
+            match cdp::read_active_port(Path::new(dir)) {
+                Some(ep) => {
+                    println!("端点: 127.0.0.1:{} {}", ep.port, ep.path);
+                    match cdp::fetch_all_cookies(&ep) {
+                        Ok(cookies) => {
+                            println!("cookie 数量: {}", cookies.len());
+                            for c in cookies.iter().take(12) {
+                                println!("  - {} {} (len={})", c.domain, c.name, c.value.len());
+                            }
+                            match session_mod::bilibili_cookie_line(&cookies) {
+                                Some(line) => println!(
+                                    "B 站 Cookie 串: 长度 {} 字节",
+                                    line.len()
+                                ),
+                                None => println!("B 站 Cookie 串: 无（未登录或无 SESSDATA）"),
+                            }
+                        }
+                        Err(e) => println!("读取失败: {e}"),
+                    }
+                }
+                None => println!("未找到 DevToolsActivePort"),
+            }
+        }
         "analyze" => {
             let Some(url) = pos.first() else {
                 eprintln!("缺少 url");
@@ -94,7 +150,13 @@ fn main() {
                         a.upload_date
                     );
                     println!("链接   : {}", a.webpage_url);
+                    if let Some(notice) = &a.notice {
+                        println!("提示   : {notice}");
+                    }
                     println!("封面   : {:?}", a.thumbnail_url);
+                    let (spec_line, extra_line) = anyvideo::variants::summary_lines(&a);
+                    println!("{spec_line}");
+                    println!("{extra_line}");
                     println!("variants ({}):", a.variants.len());
                     for (idx, v) in a.variants.iter().enumerate() {
                         println!(

@@ -8,6 +8,24 @@
 
 ![AnyVideo Logo](assets/icon.png)
 
+## 界面截图
+
+![AnyVideo 主界面：解析 B 站番剧合集链接](docs/screenshots/main.png)
+
+> 上图：粘贴 B 站番剧合集链接 `https://www.bilibili.com/bangumi/play/ss28747` 并点击「解析链接」后的主界面——顶栏显示 B 站登录态（已登录 · 年度大会员）与引擎版本（yt-dlp 2026.12.12）；链接下方即时显示“网站 / 登录态 / 会员”状态 pill；视频信息卡含等比缩放不变形的封面、标题与元数据；两行绿色小字给出最高可下载规格（2160P · H.264 · 17.7 Mbps）与解析参数；橙色提示条说明合集链接已自动定位到最新一话（第 205 话《慕兰之战29》，ep3854829），旁边「去设置」一键跳到登录态设置；「下载参数」下拉框可切换清晰度 / 视频编码 / 视频格式 / 动态范围（默认最高）；底部为「一键下载」「复制迅雷链接」「用迅雷打开」「导出 .txt」。
+
+### 界面速览
+
+| 区域 | 内容 |
+| --- | --- |
+| 顶栏 | Logo 与标语、B 站登录态与会员 pill（已登录用户 · 年度大会员 / 未登录）、引擎就绪 pill（yt-dlp 版本）、页面切换「下载 / 设置」 |
+| 视频链接卡 | 多行链接输入框（一次可粘贴多行批量解析，Ctrl + Enter 快速解析）、「读取剪贴板」「清空」「解析链接」；粘贴 URL 后输入框下方即时显示「网站 / 登录态 / 会员」三个状态 pill；未自动拿到登录态时状态 pill 旁出现 ⓘ 图标，点击弹出操作步骤面板（Chrome / Edge 配置地址带复制小图标） |
+| 视频信息卡 | 等比缩放封面（固定 224×126 圆角底板，按原图比例居中不变形）、标题、站点 / 时长 / 分辨率、发布日期 / 视频 ID；两行绿色小字摘要（最高可下载规格 + 解析参数）；提示条（试看提示 / 番剧合集提示 / 登录凭据说明） |
+| 下载参数 | 清晰度 / 视频编码 / 视频格式 / 帧率 / 动态范围 / 下载形态 下拉框（选项联动、默认最高），「默认最高画质」一键复位，已选档位摘要与音视频流信息 |
+| 操作按钮 | 一键下载、复制迅雷链接、用迅雷打开、导出 .txt、保存目录提示 |
+| 下载任务 | 排队 / 下载中 / 合并中 / 已完成 / 失败 状态与进度、速度、体积；打开文件 / 打开文件夹 / 移除 / 重试 |
+| 设置页 | 各分栏默认全部折叠、登录态置顶，点击标题行展开 / 收起：登录态（启动自检 + 各浏览器运行状态 + ⓘ 操作步骤 + 粘贴 Cookie）、下载位置、各站点登录字段说明、下载与网络、下载引擎（yt-dlp + FFmpeg）、支持的视频网站、软件更新、关于 |
+
 ## 支持的视频网站
 
 AnyVideo 本身不维护固定站点白名单，解析能力来自托管的 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 引擎。当前随包分发的引擎版本是 **yt-dlp 2026.12.12**，运行 `--list-extractors` 实际可列出 **1756 个提取器**（覆盖全球 1000 多个音视频站点；厂商子站、分类页各算一个提取器，所以数字大于站点数；其中 134 条在当前版本标注为 `CURRENTLY BROKEN`），另有通用「直链提取器」兜底。
@@ -16,7 +34,7 @@ AnyVideo 本身不维护固定站点白名单，解析能力来自托管的 [yt-
 
 | 平台 | 提取器 | 备注 |
 | --- | --- | --- |
-| 哔哩哔哩 | BiliBili、BiliBiliBangumi、BilibiliAudio 等 | 已实测：匿名可拿到 1080P，更高画质需登录态 |
+| 哔哩哔哩 | BiliBili、BiliBiliBangumi、BilibiliAudio 等 | 已实测：普通投稿匿名可拿到 1080P，更高画质需登录态；番剧 / 会员内容匿名通常只有 480P 试看片段，完整正片需大会员登录态 |
 | 抖音 | Douyin | 受平台风控影响时，更新 yt-dlp 后重试 |
 | 小红书 | XiaoHongShu | — |
 | 微博 | Weibo、WeiboVideo、WeiboUser | — |
@@ -50,8 +68,9 @@ YouTube（含 clip）、TikTok、X（Twitter）、Instagram、Facebook、Reddit�
 ## 功能（v1）
 
 - **解析任意视频链接**：内置托管引擎 yt-dlp（覆盖 B 站、YouTube、抖音等数千个站点与直链），并留出可扩展的原生 Rust `Extractor` 接口。
-- **视频信息卡**：封面、标题、作者、时长、分辨率、播放量、发布日期、站点。
-- **画质档位（Variant）**：解析结果整理为可读档位（分辨率 / 帧率 / HDR / 编码 / 码率 / 预计大小），默认选中 **Best Variant（最高画质）**；音视频分离流（如 B 站 DASH）由 FFmpeg 自动合并为完整成片。
+- **视频信息卡**：封面（固定 224×126 圆角底板，封面按原图宽高比等比缩放后居中绘制、直接画在底板上不进排版流，如 B 站番剧 270×393 竖版封面不变形，右侧标题与信息文字从底板右侧起排不重叠）、标题、作者、时长、分辨率、播放量、发布日期、站点。
+- **解析结果摘要（绿色小字）**：解析完成后在预览卡顶部以两行绿色小字给出“最高可下载规格”（清晰度 / 编码 / 码率 / 帧率 / 动态范围 / 容器 / 音频 / 预计大小 / 下载形态）与“解析参数”（站点、提取器、视频 ID、时长、分辨率、播放量、发布日期、作者、可选档位数、格式选择器、是否需要请求头等）。
+- **画质档位（Variant）**：解析结果整理为可读档位（分辨率 / 帧率 / HDR / 编码 / 码率 / 预计大小），默认选中 **Best Variant（最高画质）**；预览卡与批量队列用下拉框分别选择 **清晰度 / 视频编码 / 视频格式 / 帧率 / 动态范围 / 下载形态**（有多个取值才展示），选项随其他维度联动，默认仍为最高；音视频分离流（如 B 站 DASH）由 FFmpeg 自动合并为完整成片。
 - **一键下载**：进度条、百分比、速度、已下载 / 总量、剩余时间、合并阶段提示；支持取消、失败或取消后重试（断点续传）、打开文件 / 文件夹。
 - **批量解析**：一次粘贴多行 URL，解析完成后逐项 / 全部加入下载队列；并发下载数可调（默认 2）。
 - **迅雷交接（Thunder Handoff）**：
@@ -59,7 +78,10 @@ YouTube（含 clip）、TikTok、X（Twitter）、Instagram、Facebook、Reddit�
   - 「用迅雷打开」：同时复制并唤起本机迅雷协议；
   - 「导出 .txt」：导出带说明注释的 Thunder Link 文本；
   - 合并好的最高清成片只由「一键下载」产出（本地 FFmpeg 合并）。
-- **登录态（Login State）**：设置中可选「从浏览器读取登录态（Edge / Chrome / Firefox）」或「粘贴 Cookie 字符串 / Netscape cookies.txt」；未配置时对 B 站展示 Anonymous Limit 提示（匿名一般最高 1080P，1080P 高码率 / 4K / HDR / 杜比视界等需登录态，部分还需大会员）。
+- **登录态（Login State）**：设置中可选“从浏览器读取登录态（Edge / Chrome / Firefox）”或“粘贴 Cookie 字符串 / Netscape cookies.txt”；未配置时对 B 站展示 Anonymous Limit 提示（匿名一般最高 1080P，番剧 / 大会员内容只能获取试看片段，1080P 高码率 / 4K / HDR / 杜比视界等需登录态，部分还需大会员）。番剧只解析到试看片段时，预览卡会单独给出试看提示。
+- **B 站番剧合集链接（/bangumi/play/ss…）**：yt-dlp 的 BiliBiliBangumiSeason 只从页面 ld+json 取信息，带 Cookie 时 B 站返回的新版页面不含该块会直接报 `Unable to extract info`；本软件改为先查 B 站官方剧集接口（section 取正片列表、view 取合集名与 `new_ep`），定位合集页默认打开的**当前最新一话**（如 ss28747 → 第 205 话 ep3854829，而不是第 1 话，也不会误取未播出的预告），再用单话（ep）链接做正常解析；预览卡提示合集名、总话数与当前话数（要看其他话粘贴对应单话链接即可）；b23.tv 短链会先展开再判断。
+- **启动自检（浏览器与账号状态）**：软件启动时后台检测本机 Edge / Chrome / Firefox 的安装与运行状态、B 站登录态与会员标记（大会员 / 非大会员）。优先用粘贴的 Cookie 调 B 站 nav 接口；否则遍历本机所有已安装浏览器（配置的优先，再按 Edge / Chrome / Firefox）：运行中的 Chrome / Edge 可通过浏览器自带的本地远程调试端口（在 chrome://inspect/#remote-debugging 或 edge://inspect/#remote-debugging 勾选“Allow remote debugging for this browser instance”，首次连接在浏览器弹窗点“允许”）直接读到 `SESSDATA`、`bili_jct` 等 Cookie；未运行的浏览器与 Firefox 通过 yt-dlp 导出 Cookie。找到已登录 B 站的浏览器就自动用于解析与下载（Cookie 只保存在内存，不落盘）；全部不可用时列出各浏览器探测结果并回退匿名，避免解析直接失败。检测结果显示在顶栏状态 pill 与“设置 → 登录态”的启动自检区；链接输入框粘贴 URL（非空）后，输入框下方即时显示“网站 / 登录态 / 会员”三个状态 pill，无需等到解析完成；未能自动拿到登录态时，状态 pill 旁出现 ⓘ 图标，点击后弹出“获取 B 站登录态的操作步骤”面板（再次点击图标、点击面板外或按 Esc 关闭），其中 Chrome / Edge 两个配置地址后各带复制小图标，点击即复制并显示“已复制”，面板末尾附当前各浏览器探测结果，不占用界面空间。设置页各分栏默认全部折叠，登录态置顶，点击标题行展开 / 收起。
+- **各站点登录字段说明**：设置页固定列出各视频网站需要粘贴的登录字段（如哔哩哔哩 SESSDATA、X auth_token + ct0、Instagram sessionid、TikTok sid_tt 等）与获取方式；解析完成后预览卡底部还会按当前站点单独显示“登录凭据说明”（需要粘贴的字段、获取方式、当前登录状态）。
 - **下载历史**：完成 / 失败 / 取消的任务持久化，重启后仍可查看与打开文件。
 - **托管引擎（Managed Engine）**：程序自动定位 `bin/yt-dlp.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`；缺失时自动补下载；设置中可一键更新 yt-dlp、重新检测、手动指定路径。
 - **软件本体更新（Application Update）**：启动时每天自动检查一次 GitHub 最新 Release（可关闭），也可在「设置 → 软件更新」手动检查；发现新版本后由用户确认下载独立 `AnyVideo.exe`，校验后自动替换并重启，失败自动回滚。只替换程序本体，不动 `bin\` 引擎与用户数据。
@@ -100,7 +122,7 @@ dist\AnyVideo\
 | --- | --- |
 | 下载位置 | 默认 `Downloads\AnyVideo`，可改目录或打开 |
 | 从浏览器读取 | 让 yt-dlp 用 `--cookies-from-browser` 读取本机 Edge / Chrome / Firefox 登录态 |
-| 粘贴 Cookie | 支持 `SESSDATA=xxx; bili_jct=xxx` 这类 Cookie 字符串，或 Netscape 格式 cookies.txt 全文；优先于浏览器读取 |
+| 粘贴 Cookie | 支持 `SESSDATA=xxx; bili_jct=xxx` 这类 Cookie 字符串，或 Netscape 格式 cookies.txt 全文；优先于浏览器读取；各站点需要粘贴的字段见设置页“各站点登录字段说明”与解析后的预览卡说明 |
 | 并发下载数 | 1–4，默认 2 |
 | 代理 | 如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`，留空直连 |
 | 下载引擎 | 查看 yt-dlp 版本与 FFmpeg 状态；检查 yt-dlp 更新；重新检测；打开工具目录；高级：手动指定 yt-dlp.exe / FFmpeg 目录 |
@@ -112,7 +134,13 @@ dist\AnyVideo\
 ## 常见问题
 
 - **为什么 B 站最高只显示 1080P？** 匿名访问只开放到 1080P；1080P 高码率 / 4K / HDR / 杜比视界需要登录态（部分还需大会员）。在「设置」里从浏览器读取登录态，或粘贴 Cookie（`SESSDATA=...`）。
+- **番剧为什么只解析到 480P、下载下来只有几分钟？** B 站对未登录或非大会员账号只返回试看片段（`durl` 单文件 480P），yt-dlp 会给出试看警告，界面预览卡会提示“当前只解析到试看片段”；导入大会员登录态后重新解析即可拿到完整正片与更高画质。
+- **粘贴 B 站番剧合集链接（/bangumi/play/ss…）为什么解析成了某一话？** 软件会查 B 站剧集接口定位到合集页默认打开的当前最新一话（接口字段 `new_ep`，例如 ss28747 → 第 205 话；已完结番剧即最后一话），预览卡提示里会写明合集名、总话数与当前话数；想看其他话请粘贴对应的单话链接（`/bangumi/play/ep…`）。这样规避了 yt-dlp 番剧合集提取器在带 Cookie 时拿不到新版页面 ld+json 而报 `Unable to extract info` 的问题，也避免匿名逐话枚举整季几百话的漫长等待。
 - **Chrome 读取登录态失败？** 新版 Chrome 在 Windows 上启用了 App-Bound 加密，yt-dlp 可能无法复制 Cookie 数据库；请关闭浏览器后重试，或改用「粘贴 Cookie」。
+- **顶栏显示“B站 登录态不可用”？** 在“设置 → 登录态 → 启动自检”查看原因（设置页各栏默认折叠，点击“登录态”展开），或点击链接输入框下方状态 pill 旁的 ⓘ 图标查看操作步骤（Chrome / Edge 配置地址可一键复制）。Chrome / Edge 正在运行时 Cookie 数据库被独占锁定（Windows 限制）：
+  - 推荐：在 Chrome 地址栏打开 `chrome://inspect/#remote-debugging`（Edge 打开 `edge://inspect/#remote-debugging`），勾选“Allow remote debugging for this browser instance”。开关立即生效并跨重启保留，之后贴入 B 站链接会自动经本地调试端口读取运行中浏览器的 `SESSDATA` 与 `bili_jct`（首次连接浏览器弹窗点“允许”）；
+  - 或关闭浏览器（Edge 若开了“启动增强”需一并关闭后台）后点“重新检测”；
+  - 或直接粘贴 `SESSDATA`（F12 → 应用 → Cookie）。Firefox 运行中可直接读取；Cookie 若为浏览器新版应用绑定加密（v20），yt-dlp 无法解密，请用远程调试方式或“粘贴 Cookie”。
 - **迅雷下载 403 / 只有分离的两条链接？** 最高画质通常是 DASH 音视频分离流，且平台校验 Referer/Cookie，迅雷无法携带请求头也无法自动合并；界面已明确提示。完整成片请用「一键下载」。
 - **直链有时效**：平台直链通常几小时后过期，复制/导出的迅雷链接请尽快使用；过期后重新解析即可。
 - **引擎缺失 / 被杀毒软件拦截？** 设置页点「重新检测引擎」，或在设置中手动指定 `yt-dlp.exe` 与 FFmpeg 目录。
@@ -124,6 +152,7 @@ dist\AnyVideo\
 VERSION             仓库根版本文件：只写 x.y（如 0.1），zz 由 CI 按已有 tag 推导
 .github/workflows/release.yml  推送 main（忽略纯文档）或手动触发：测试 → 构建 → 打包 → 发布 Release
 packaging/使用说明.txt          使用说明模板，CI 打包时把 {{VERSION}} 替换为 Build Version
+docs/screenshots/main.png       README 界面截图（主界面）
 assets/
 ├── icon.png         1024×1024 Logo 母版（透明底圆角方形）
 ├── icon-256.png     256×256，运行时窗口图标（include_bytes!）
@@ -142,6 +171,8 @@ src/
 ├── update.rs       Application Update：检查最新 Release、下载独立 AnyVideo.exe、PE 校验、PowerShell 自替换与回滚
 ├── version.rs      Build Version（x.y.zz）解析/比较，当前构建版本与是否正式构建
 ├── cookies.rs      Login State → cookies.txt（Cookie 字符串自动转 Netscape 格式）
+├── session.rs      启动自检：浏览器安装 / 运行状态、遍历浏览器探测 B 站登录态与会员标记（粘贴 Cookie、本地 CDP 远程调试端口、yt-dlp 导出）
+├── cdp.rs          极简本地 CDP WebSocket 客户端：读取 DevToolsActivePort 并调用 Storage.getCookies（仅连 127.0.0.1）
 ├── store.rs        Download Task 存储 + 下载历史持久化（最多保留 60 条终态）
 ├── sites.rs        支持站点简表（设置页小字与 README 共用口径）
 ├── settings.rs     %LOCALAPPDATA%\AnyVideo 路径与设置读写
@@ -189,8 +220,9 @@ registry.register(Box::new(MySiteExtractor));
 ## 开发与构建
 
 ```powershell
-cargo test                 # 27 个单元测试：Variant 排序、Thunder、Cookie、错误映射、进度解析、Build Version、Release 解析、自替换脚本等
+cargo test                 # 55 个单元测试：Variant 排序与未知编码格式、下载参数下拉选择、解析摘要、Thunder、Cookie、错误映射、进度解析、B 站番剧合集解析（ss 链接识别 / 剧集接口 JSON 解析 / 短 Cookie 头）、启动自检与站点字段匹配、CDP WebSocket 客户端、Build Version、Release 解析、自替换脚本等
 cargo run --bin AnyVideo   # 调试运行 GUI（带控制台，便于看日志；显示 0.1.00-dev，不启用自动更新）
+cargo run --bin avcli -- session [--browser edge|chrome|firefox] [--cookie "SESSDATA=..."]
 cargo run --bin avcli -- analyze "https://www.bilibili.com/video/BV1VxU8zmEXE/"
 cargo run --bin avcli -- download "<url>" "30080+30280" ".\out" --base "demo [1080P]"
 cargo build --release --bin AnyVideo   # 本地产物 target\release\AnyVideo.exe（未注入版本时显示 0.1.00-dev）

@@ -162,6 +162,327 @@ pub fn friendly_error(stderr: &str, stdout: &str) -> String {
     }
 }
 
+/// B 站番剧合集（/bangumi/play/ss<季 id>）定位到的当前话与合集信息
+#[derive(Clone, Debug, PartialEq)]
+pub struct BiliSeason {
+    pub season_id: String,
+    pub title: String,
+    pub total: usize,
+    pub ep_id: String,
+    pub ep_index: String,
+    pub ep_title: String,
+    pub ep_url: String,
+}
+
+impl BiliSeason {
+    /// 解析合集链接时展示给用户的提示
+    pub fn notice(&self) -> String {
+        let series = if self.title.trim().is_empty() {
+            "B 站番剧合集".to_string()
+        } else {
+            format!("B 站番剧合集《{}》", self.title.trim())
+        };
+        let idx = self.ep_index.trim();
+        let t = self.ep_title.trim();
+        let ep_label = match (idx.is_empty(), t.is_empty()) {
+            (false, false) => format!("第 {idx} 话《{t}》"),
+            (false, true) => format!("第 {idx} 话"),
+            (true, false) => format!("《{t}》"),
+            (true, true) => "最新一话".to_string(),
+        };
+        format!(
+            "该链接是 {series}（共 {} 话），已自动定位到最新一话：{ep_label}（ep{}）；要看其他话请粘贴对应的单话链接（…/bangumi/play/ep…）。",
+            self.total, self.ep_id
+        )
+    }
+}
+
+/// 番剧剧集条目（来自 B 站剧集接口的 episodes 数组）
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeasonEpisodeInfo {
+    pub id: String,
+    /// 集数序号（接口字段 title，如 "205"）
+    pub index: String,
+    /// 长标题（接口字段 long_title，如 "慕兰之战29"）
+    pub title: String,
+    pub share_url: String,
+}
+
+/// 识别 B 站番剧合集链接（/bangumi/play/ss<季 id>），返回季 id
+pub fn bilibili_season_id(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    if !lower.contains("bilibili.com") {
+        return None;
+    }
+    let marker = "/bangumi/play/ss";
+    let idx = lower.find(marker)?;
+    let rest = &lower[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        Some(digits)
+    }
+}
+
+/// 构造单话链接：优先用接口返回的 share_url，不合法时用 ep id 拼
+pub fn bilibili_ep_url(ep_id: &str, share_url: &str) -> String {
+    let s = share_url.trim();
+    if s.to_ascii_lowercase()
+        .contains("bilibili.com/bangumi/play/ep")
+    {
+        s.to_string()
+    } else {
+        format!("https://www.bilibili.com/bangumi/play/ep{ep_id}")
+    }
+}
+
+fn value_to_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn episode_from_value(v: &Value) -> Option<SeasonEpisodeInfo> {
+    let id = value_to_id(v.get("id")?)?;
+    let text = |key: &str| -> String {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    Some(SeasonEpisodeInfo {
+        id,
+        index: text("title"),
+        title: text("long_title"),
+        share_url: text("share_url"),
+    })
+}
+
+/// 解析 `pgc/web/season/section` 接口 JSON 的正片列表（main_section.episodes）
+pub fn episodes_from_section_json(json: &str) -> Option<Vec<SeasonEpisodeInfo>> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let eps = v
+        .get("result")?
+        .get("main_section")?
+        .get("episodes")?
+        .as_array()?;
+    let list: Vec<SeasonEpisodeInfo> = eps.iter().filter_map(episode_from_value).collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
+}
+
+/// 解析 `pgc/view/web/season` 接口 JSON 的 episodes 列表（含正片与预告等，用在 section 接口失败时的回退）
+pub fn episodes_from_view_json(json: &str) -> Option<Vec<SeasonEpisodeInfo>> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let eps = v.get("result")?.get("episodes")?.as_array()?;
+    let list: Vec<SeasonEpisodeInfo> = eps.iter().filter_map(episode_from_value).collect();
+    if list.is_empty() {
+        None
+    } else {
+        Some(list)
+    }
+}
+
+/// 从 `pgc/view/web/season` 的 new_ep 字段取「当前最新一话」：(ep_id, 集数序号)。
+/// B 站合集播放页默认打开的就是这一话（进行中的番剧会指到最新已播出的一话，而不是预告或第一话）。
+pub fn new_ep_from_view_json(json: &str) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let ne = v.get("result")?.get("new_ep")?;
+    let id = value_to_id(ne.get("id")?)?;
+    let index = match ne.get("title") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    Some((id, index))
+}
+
+/// 从 `pgc/view/web/season` 接口 JSON 中取合集名
+pub fn season_title_from_view_json(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let t = v
+        .get("result")?
+        .get("season_title")?
+        .as_str()?
+        .trim()
+        .to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// 决定合集链接对应的是哪一话：
+/// 1) 优先用接口的 new_ep（B 站页面默认打开的最新一话，如 ss28747 → 第 205 话 ep3854829）；
+/// 2) 没有 new_ep 时取正片列表最后一话（最新一话）；
+/// 3) 列表里能找到 new_ep 对应条目时用条目的集数 / 长标题 / share_url 补全，找不到则用 new_ep 自身字段。
+pub fn pick_bilibili_season_episode(
+    main_episodes: &[SeasonEpisodeInfo],
+    new_ep: Option<&(String, String)>,
+) -> Option<SeasonEpisodeInfo> {
+    if let Some((nid, nindex)) = new_ep {
+        if let Some(found) = main_episodes.iter().find(|e| &e.id == nid) {
+            return Some(found.clone());
+        }
+        return Some(SeasonEpisodeInfo {
+            id: nid.clone(),
+            index: nindex.clone(),
+            title: String::new(),
+            share_url: String::new(),
+        });
+    }
+    main_episodes.last().cloned()
+}
+
+fn http_get_json(url: &str, cookie_header: Option<&str>) -> Result<Value, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(15))
+        .redirects(3)
+        .build();
+    let mut req = agent
+        .get(url)
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .set("Referer", "https://www.bilibili.com/");
+    if let Some(c) = cookie_header {
+        req = req.set("Cookie", c);
+    }
+    let resp = req.call().map_err(|e| format!("请求失败：{e}"))?;
+    let text = resp.into_string().map_err(|e| format!("读取响应失败：{e}"))?;
+    serde_json::from_str::<Value>(&text).map_err(|e| format!("响应不是有效 JSON：{e}"))
+}
+
+/// 展开 b23.tv 短链，拿到最终跳转地址
+fn expand_b23_link(url: &str) -> Option<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(12))
+        .redirects(5)
+        .build();
+    let resp = agent
+        .get(url)
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .call()
+        .ok()?;
+    Some(resp.get_url().to_string())
+}
+
+/// 从设置里取接口用的短 Cookie 头：只保留 SESSDATA / bili_jct / DedeUserID 等关键项。
+/// 浏览器导出的整串 Cookie 可能长达数 KB（上百个字段），直接放进请求头会被 B 站接口 400 拒绝。
+fn cookie_header_from_settings(settings: &Settings) -> Option<String> {
+    let p = settings.cookies_paste.trim();
+    if p.is_empty() {
+        return None;
+    }
+    let keep = ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"];
+    let mut out: Vec<String> = Vec::new();
+    if p.contains('\t') {
+        // Netscape cookies.txt 格式：domain\tflag\tpath\tsecure\texpiry\tname\tvalue
+        for line in p.lines() {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() >= 7 && keep.contains(&cols[5]) {
+                out.push(format!("{}={}", cols[5], cols[6]));
+            }
+        }
+    } else {
+        let p = p
+            .strip_prefix("Cookie:")
+            .or_else(|| p.strip_prefix("cookie:"))
+            .unwrap_or(p);
+        for seg in p.split(';') {
+            if let Some((k, v)) = seg.trim().split_once('=') {
+                let k = k.trim();
+                if keep.contains(&k) {
+                    out.push(format!("{k}={}", v.trim()));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out.join("; "))
+    }
+}
+
+/// 把 B 站番剧合集（ss）解析为「当前最新一话」的 ep 链接与合集信息。
+/// yt-dlp 2026.12.12 的 BiliBiliBangumiSeason 只从页面的 ld+json 块取信息：带 Cookie 时 B 站返回新版页面不含该块，
+/// 会直接报 “Unable to extract info”；匿名请求虽然能过，但会把整季几百话逐话枚举，非常慢且不符合单视频模型。
+/// 这里改为查官方剧集接口（section 取正片列表、view 取合集名与 new_ep），按 B 站合集页默认打开的最新一话定位 ep 链接，
+/// 再按单话（ep）链接走正常的 yt-dlp 解析。
+pub fn resolve_bilibili_season(
+    season_id: &str,
+    cookie_header: Option<&str>,
+) -> Result<BiliSeason, String> {
+    let section_url = format!(
+        "https://api.bilibili.com/pgc/web/season/section?season_id={season_id}"
+    );
+    let view_url = format!("https://api.bilibili.com/pgc/view/web/season?season_id={season_id}");
+    let main_episodes: Vec<SeasonEpisodeInfo> = match http_get_json(&section_url, cookie_header) {
+        Ok(v) => episodes_from_section_json(&v.to_string()).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+    let mut season_title: Option<String> = None;
+    let mut new_ep: Option<(String, String)> = None;
+    let mut view_episodes: Vec<SeasonEpisodeInfo> = Vec::new();
+    if let Ok(v) = http_get_json(&view_url, cookie_header) {
+        let text = v.to_string();
+        season_title = season_title_from_view_json(&text);
+        new_ep = new_ep_from_view_json(&text);
+        view_episodes = episodes_from_view_json(&text).unwrap_or_default();
+    }
+    let main_len = main_episodes.len();
+    let list = if main_len > 0 {
+        main_episodes
+    } else {
+        view_episodes
+    };
+    let Some(target) = pick_bilibili_season_episode(&list, new_ep.as_ref()) else {
+        return Err(format!(
+            "无法解析该 B 站番剧合集（ss{season_id}）：剧集列表接口没有返回可用的剧集"
+        ));
+    };
+    // 正片总数：优先正片列表长度；拿不到正片列表时用最新一话的集数序号；再不行退为列表条数
+    let total = if main_len > 0 {
+        main_len
+    } else {
+        target
+            .index
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .unwrap_or(list.len())
+    };
+    let ep_url = bilibili_ep_url(&target.id, &target.share_url);
+    Ok(BiliSeason {
+        season_id: season_id.to_string(),
+        title: season_title.unwrap_or_default(),
+        total,
+        ep_id: target.id,
+        ep_index: target.index,
+        ep_title: target.title,
+        ep_url,
+    })
+}
+
 /// 调用 yt-dlp 解析 URL（metadata only）
 pub fn analyze(
     url: &str,
@@ -173,10 +494,36 @@ pub fn analyze(
         "下载引擎尚未就绪（缺少 yt-dlp），请稍候或到「设置」检查下载引擎".to_string()
     })?;
     let url = url.trim();
+    // 1. B 站番剧合集（ss…）链接：先定位到正片第一话再按单话解析（含 b23.tv 短链展开）
+    let mut season_id = bilibili_season_id(url);
+    if season_id.is_none() && url.to_ascii_lowercase().contains("b23.tv") {
+        if let Some(expanded) = expand_b23_link(url) {
+            season_id = bilibili_season_id(&expanded);
+        }
+    }
+    if let Some(sid) = season_id {
+        let cookie_header = cookie_header_from_settings(settings);
+        let season = resolve_bilibili_season(&sid, cookie_header.as_deref())?;
+        let mut analysis = analyze_with_yt(&season.ep_url, yt, settings, data_dir)?;
+        let notice = season.notice();
+        analysis.notice = Some(match analysis.notice.take() {
+            Some(existing) if !existing.is_empty() => format!("{notice} {existing}"),
+            _ => notice,
+        });
+        return Ok(analysis);
+    }
+    analyze_with_yt(url, yt, settings, data_dir)
+}
+
+fn analyze_with_yt(
+    url: &str,
+    yt: &Path,
+    settings: &Settings,
+    data_dir: &Path,
+) -> Result<Analysis, String> {
     let mut args: Vec<String> = vec![
         "--ignore-config".into(),
         "--no-playlist".into(),
-        "--no-warnings".into(),
         "-J".into(),
         "--socket-timeout".into(),
         "20".into(),
@@ -218,7 +565,10 @@ pub fn analyze(
     if !status.success() {
         return Err(friendly_error(&err_text, &out_text));
     }
-    build_analysis(url, &out_text)
+    let mut analysis = build_analysis(url, &out_text)?;
+    // 保留 yt-dlp 的试看警告，成功解析时也要提示给界面
+    analysis.notice = preview_notice_from_stderr(&err_text);
+    Ok(analysis)
 }
 
 pub fn build_analysis(url: &str, json_text: &str) -> Result<Analysis, String> {
@@ -327,7 +677,22 @@ pub fn build_analysis(url: &str, json_text: &str) -> Result<Analysis, String> {
         selected: 0,
         is_bilibili,
         best_height,
+        notice: None,
     })
+}
+
+/// 把 yt-dlp 的“仅试看片段”警告转成用户提示（成功解析路径使用）
+pub fn preview_notice_from_stderr(stderr: &str) -> Option<String> {
+    let hit = stderr
+        .lines()
+        .any(|l| l.contains("Only preview format is available"));
+    if !hit {
+        return None;
+    }
+    Some(
+        "当前只解析到试看片段：完整正片与更高画质需要大会员登录态，请在“设置”导入浏览器登录态或粘贴 Cookie 后重新解析。"
+            .into(),
+    )
 }
 
 // ============================ 下载 ============================
@@ -914,5 +1279,138 @@ mod tests {
         assert!(
             friendly_error("[bili] ERROR: [BiliBili] 123: Video unavailable", "").contains("下架")
         );
+    }
+
+    #[test]
+    fn preview_warning_maps_to_notice() {
+        let stderr = "WARNING: [BiliBiliBangumi] Only preview format is available, you have to become a premium member to access full video. Use --cookies-from-browser or --cookies for the authentication.";
+        let notice = preview_notice_from_stderr(stderr).expect("试看警告应转成提示");
+        assert!(notice.contains("试看"));
+        assert!(preview_notice_from_stderr("WARNING: [youtube] something else").is_none());
+        assert!(preview_notice_from_stderr("").is_none());
+    }
+
+    #[test]
+    fn bilibili_season_id_matching() {
+        assert_eq!(
+            bilibili_season_id("https://www.bilibili.com/bangumi/play/ss28747").as_deref(),
+            Some("28747")
+        );
+        assert_eq!(
+            bilibili_season_id("https://www.bilibili.com/bangumi/play/ss28747?spm_id_from=333.1")
+                .as_deref(),
+            Some("28747")
+        );
+        assert_eq!(
+            bilibili_season_id("https://m.bilibili.com/bangumi/play/ss123/").as_deref(),
+            Some("123")
+        );
+        assert_eq!(
+            bilibili_season_id("https://www.bilibili.com/bangumi/play/ep3854829"),
+            None
+        );
+        assert_eq!(
+            bilibili_season_id("https://www.bilibili.com/video/BV1VxU8zmEXE/"),
+            None
+        );
+        assert_eq!(bilibili_season_id("https://www.bilibili.com/bangumi/play/ss"), None);
+    }
+
+    #[test]
+    fn season_json_parsing_and_latest_episode_pick() {
+        let section = r#"{"code":0,"message":"success","result":{"main_section":{"episodes":[
+            {"id":733316,"title":"1","long_title":"凡人风起天南1重制版","share_url":"https://www.bilibili.com/bangumi/play/ep733316"},
+            {"id":3854829,"title":"205","long_title":"慕兰之战29","share_url":"https://www.bilibili.com/bangumi/play/ep3854829"}]}}}"#;
+        let main = episodes_from_section_json(section).unwrap();
+        assert_eq!(main.len(), 2);
+        assert_eq!(main[1].id, "3854829");
+        assert_eq!(main[1].index, "205");
+        assert_eq!(main[1].title, "慕兰之战29");
+
+        let view = r#"{"code":0,"result":{"season_title":"凡人修仙传","new_ep":{"id":3854829,"is_new":1,"title":"205"},
+            "episodes":[{"id":3854829,"title":"205","long_title":"慕兰之战29","share_url":"https://www.bilibili.com/bangumi/play/ep3854829"},
+                        {"id":4292450,"title":"206","long_title":"慕兰之战30","share_url":"https://www.bilibili.com/bangumi/play/ep4292450"}]}}"#;
+        assert_eq!(season_title_from_view_json(view).as_deref(), Some("凡人修仙传"));
+        let new_ep = new_ep_from_view_json(view).unwrap();
+        assert_eq!(new_ep, ("3854829".to_string(), "205".to_string()));
+
+        // 有 new_ep：定位到最新一话（第 205 话），不是第 1 话，也不是预告（206）
+        let picked = pick_bilibili_season_episode(&main, Some(&new_ep)).unwrap();
+        assert_eq!(picked.id, "3854829");
+        assert_eq!(picked.index, "205");
+        assert_eq!(picked.title, "慕兰之战29");
+        assert_eq!(
+            picked.share_url,
+            "https://www.bilibili.com/bangumi/play/ep3854829"
+        );
+        // new_ep 不在正片列表里：仍按 new_ep 定位
+        let picked2 =
+            pick_bilibili_season_episode(&main, Some(&("999".into(), "9".into()))).unwrap();
+        assert_eq!(picked2.id, "999");
+        assert_eq!(picked2.index, "9");
+        // 没有 new_ep：取正片最后一话
+        let picked3 = pick_bilibili_season_episode(&main, None).unwrap();
+        assert_eq!(picked3.id, "3854829");
+        assert!(pick_bilibili_season_episode(&[], None).is_none());
+
+        assert!(episodes_from_section_json(r#"{"code":-404,"result":null}"#).is_none());
+        assert!(episodes_from_section_json("not json").is_none());
+        assert!(episodes_from_section_json(
+            r#"{"result":{"main_section":{"episodes":[]}}}"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn view_episodes_fallback_and_ep_url() {
+        let view = r#"{"result":{"episodes":[{"id":733316,"title":"1","long_title":"x","share_url":""}]}}"#;
+        let eps = episodes_from_view_json(view).unwrap();
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].id, "733316");
+        // share_url 为空时用 ep id 拼链接
+        assert_eq!(
+            bilibili_ep_url(&eps[0].id, &eps[0].share_url),
+            "https://www.bilibili.com/bangumi/play/ep733316"
+        );
+        assert_eq!(
+            bilibili_ep_url("1", "https://www.bilibili.com/bangumi/play/ep999"),
+            "https://www.bilibili.com/bangumi/play/ep999"
+        );
+        assert!(new_ep_from_view_json(r#"{"result":{"episodes":[]}}"#).is_none());
+    }
+
+    #[test]
+    fn season_notice_contains_key_info() {
+        let s = BiliSeason {
+            season_id: "28747".into(),
+            title: "凡人修仙传".into(),
+            total: 205,
+            ep_id: "3854829".into(),
+            ep_index: "205".into(),
+            ep_title: "慕兰之战29".into(),
+            ep_url: "https://www.bilibili.com/bangumi/play/ep3854829".into(),
+        };
+        let n = s.notice();
+        assert!(n.contains("《凡人修仙传》"));
+        assert!(n.contains("205"));
+        assert!(n.contains("最新一话"));
+        assert!(n.contains("第 205 话《慕兰之战29》"));
+        assert!(n.contains("ep3854829"));
+        assert!(n.contains("单话链接"));
+    }
+
+    #[test]
+    fn cookie_header_keeps_only_short_session_cookies() {
+        let mut s = Settings::default();
+        s.cookies_paste = "SESSDATA=abc; buvid3=zzz; bili_jct=def; foo=bar".into();
+        assert_eq!(
+            cookie_header_from_settings(&s).as_deref(),
+            Some("SESSDATA=abc; bili_jct=def")
+        );
+        s.cookies_paste =
+            ".bilibili.com\tTRUE\t/\tFALSE\t0\tSESSDATA\tabc\n.bilibili.com\tTRUE\t/\tFALSE\t0\tbuvid3\tzzz\n"
+                .into();
+        assert_eq!(cookie_header_from_settings(&s).as_deref(), Some("SESSDATA=abc"));
+        assert!(cookie_header_from_settings(&Settings::default()).is_none());
     }
 }

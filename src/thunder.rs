@@ -128,6 +128,7 @@ mod tests {
             dr_rank: 0,
             video_kbps: Some(500.0),
             audio_kbps: if progressive { None } else { Some(128.0) },
+            audio_codec_label: if progressive { None } else { Some("AAC".into()) },
             video_bytes: None,
             audio_bytes: None,
             est_bytes: None,
