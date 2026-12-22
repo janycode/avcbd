@@ -248,24 +248,37 @@ impl AnyVideoApp {
         });
     }
 
-    /// 顶栏账号状态 pill 文案与配色
-    fn session_pill(&self) -> (String, Color32, Color32) {
+    /// 顶栏账号状态 pill 文案与配色；悬停提示放完整信息（用户名 / 无法检测的原因）
+    fn session_pill(&self) -> (String, Color32, Color32, Option<String>) {
         let acc = &self.session.bilibili;
         match &acc.login {
-            LoginState::Checking => ("B站 登录检测中…".to_string(), MUTED, CARD_2),
+            LoginState::Checking => ("B站 登录检测中…".to_string(), MUTED, CARD_2, None),
             LoginState::LoggedIn { uname } => {
-                let mut text = if uname.is_empty() {
-                    "B站 已登录".to_string()
+                let vip = acc.vip_label.clone().unwrap_or_else(|| "已登录".into());
+                let tip = if uname.is_empty() {
+                    format!("B站已登录 · {vip}")
                 } else {
-                    format!("B站 已登录 {}", truncate(uname, 12))
+                    format!("B站已登录：{uname} · {vip}")
                 };
-                if let Some(vip) = &acc.vip_label {
-                    text.push_str(&format!(" · {vip}"));
-                }
-                (text, SUCCESS, SUCCESS_SOFT)
+                (
+                    format!("B站 · {vip}"),
+                    SUCCESS,
+                    SUCCESS_SOFT,
+                    Some(tip),
+                )
             }
-            LoginState::NotLoggedIn => ("B站 未登录（匿名）".to_string(), MUTED, CARD_2),
-            LoginState::Unknown(_) => ("B站 登录态不可用".to_string(), WARN, WARN_SOFT),
+            LoginState::NotLoggedIn => (
+                "B站 未登录（匿名）".to_string(),
+                MUTED,
+                CARD_2,
+                Some("未配置登录态：B 站匿名一般最高 1080P，番剧 / 大会员内容只能获取试看片段".into()),
+            ),
+            LoginState::Unknown(reason) => (
+                "B站 登录态不可用".to_string(),
+                WARN,
+                WARN_SOFT,
+                Some(format!("无法检测 B 站登录态：{reason}")),
+            ),
         }
     }
 
@@ -1129,46 +1142,58 @@ impl AnyVideoApp {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(
                     RichText::new("AnyVideo")
-                        .font(bold(25.0))
+                        .font(bold(FS_BRAND))
                         .color(Color32::WHITE),
                 );
-                ui.add_space(-3.0);
                 ui.label(
                     RichText::new("任意视频链接 · 一键下载最高画质")
-                        .size(12.5)
+                        .size(FS_CAPTION)
                         .color(MUTED),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::nav_button(ui, "设置", self.page == Page::Settings).clicked() {
-                    if self.page != Page::Settings {
-                        self.settings_open = [false; 8];
+                let cur = match self.page {
+                    Page::Download => 0,
+                    Page::Settings => 1,
+                };
+                if let Some(idx) = theme::segmented(ui, &["下载", "设置"], cur, 76.0, 34.0) {
+                    let next = if idx == 0 {
+                        Page::Download
+                    } else {
+                        Page::Settings
+                    };
+                    if next != self.page {
+                        if next == Page::Settings {
+                            self.settings_open = [false; 8];
+                        }
+                        self.page = next;
                     }
-                    self.page = Page::Settings;
                 }
-                if theme::nav_button(ui, "下载", self.page == Page::Download).clicked() {
-                    self.page = Page::Download;
-                }
+                ui.add_space(SP_2);
+                // 引擎 pill 只在初始化中 / 异常时出现；就绪后版本号在「设置 → 下载引擎」查看
                 let tools = self.tools.lock().unwrap().clone();
-                if tools.ready {
-                    let ver = tools.yt_dlp_version.clone().unwrap_or_default();
-                    theme::pill(
-                        ui,
-                        &format!("引擎就绪 · yt-dlp {ver}"),
-                        SUCCESS,
-                        SUCCESS_SOFT,
-                    );
-                } else if !tools.status.is_empty() {
+                if !tools.ready {
                     ui.spinner();
-                    theme::pill(ui, &truncate(&tools.status, 30), WARN, WARN_SOFT);
-                } else {
-                    ui.spinner();
-                    theme::pill(ui, "引擎初始化中…", WARN, WARN_SOFT);
+                    let text = if tools.status.is_empty() {
+                        "引擎初始化中…".to_string()
+                    } else {
+                        truncate(&tools.status, 30)
+                    };
+                    let resp = theme::pill(ui, &text, WARN, WARN_SOFT);
+                    if !tools.status.is_empty() {
+                        resp.on_hover_text(
+                            RichText::new(&tools.status).size(FS_CAPTION).color(TEXT),
+                        );
+                    }
                 }
-                let (s_text, s_fg, s_bg) = self.session_pill();
-                theme::pill(ui, &s_text, s_fg, s_bg);
+                let (s_text, s_fg, s_bg, s_tip) = self.session_pill();
+                let resp = theme::pill(ui, &s_text, s_fg, s_bg);
+                if let Some(tip) = s_tip {
+                    resp.on_hover_text(RichText::new(tip).size(FS_CAPTION).color(TEXT));
+                }
                 let running = self.store.lock().unwrap().running_count();
                 let (dl_fg, dl_bg) = if running > 0 {
                     (ACCENT, ACCENT_SOFT)
@@ -1180,7 +1205,11 @@ impl AnyVideoApp {
                     running,
                     self.settings.effective_concurrency()
                 );
-                theme::pill(ui, &dl_text, dl_fg, dl_bg);
+                theme::pill(ui, &dl_text, dl_fg, dl_bg).on_hover_text(
+                    RichText::new("进行中的下载任务数 / 并发下载上限（可在设置中调整）")
+                        .size(FS_CAPTION)
+                        .color(TEXT),
+                );
             });
         });
     }
@@ -1192,15 +1221,15 @@ impl AnyVideoApp {
         let mut do_parse = false;
         let mut do_clipboard = false;
 
-        // ---- 1. URL 输入卡片 ----
+        // ---- 1. 链接卡 ----
         theme::card(ui, |ui| {
-            ui.label(RichText::new("视频链接").size(13.0).color(MUTED));
-            ui.add_space(2.0);
+            ui.label(RichText::new("视频链接").size(FS_CAPTION).color(MUTED));
+            ui.add_space(SP_1);
             egui::Frame::new()
                 .fill(INPUT_BG)
                 .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(10))
+                .corner_radius(CornerRadius::same(R_CONTROL))
+                .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.add(
                         egui::TextEdit::multiline(&mut self.url_input)
@@ -1211,13 +1240,13 @@ impl AnyVideoApp {
                                 RichText::new(
                                     "粘贴视频页面链接或直接媒体链接，支持一次粘贴多行批量解析（如 https://www.bilibili.com/video/BV...）",
                                 )
-                                .color(Color32::from_rgb(0x5E, 0x67, 0x7C)),
+                                .color(PLACEHOLDER),
                             )
-                            .font(egui::FontId::proportional(14.5)),
+                            .font(egui::FontId::proportional(FS_BODY)),
                     );
                 });
             if let Some(pills) = self.url_quick_status() {
-                ui.add_space(6.0);
+                ui.add_space(SP_2);
                 let steps_extra = self.url_steps_extra();
                 ui.horizontal_wrapped(|ui| {
                     for (text, fg, bg) in pills {
@@ -1229,12 +1258,12 @@ impl AnyVideoApp {
                 });
             }
             if let Some(summary) = self.auto_probe_summary_line() {
-                ui.add_space(4.0);
+                ui.add_space(SP_1);
                 ui.add(
-                    egui::Label::new(RichText::new(summary).size(11.5).color(FAINT)).wrap(),
+                    egui::Label::new(RichText::new(summary).size(FS_CAPTION).color(FAINT)).wrap(),
                 );
             }
-            ui.add_space(8.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 if theme::secondary_button(ui, "读取剪贴板", true).clicked() {
                     do_clipboard = true;
@@ -1250,21 +1279,21 @@ impl AnyVideoApp {
                                 "正在批量解析 {}/{}…",
                                 self.batch_done, self.batch_total
                             ))
-                            .size(13.0)
+                            .size(FS_BODY)
                             .color(MUTED),
                         );
                     } else if self.analyzing {
                         ui.spinner();
-                        ui.label(RichText::new("正在解析视频信息…").size(13.0).color(MUTED));
+                        ui.label(RichText::new("正在解析视频信息…").size(FS_BODY).color(MUTED));
                     } else if theme::primary_button(ui, "解析链接", true).clicked() {
                         do_parse = true;
                     }
                 });
             });
-            ui.add_space(2.0);
+            ui.add_space(SP_1);
             ui.label(
-                RichText::new("支持哔哩哔哩、YouTube、抖音等数千个站点与直链  ·  一次粘贴多行可批量解析  ·  Ctrl + Enter 快速解析")
-                    .size(12.0)
+                RichText::new("数千站点与直链（哔哩哔哩、YouTube、抖音等）· 多行批量解析 · Ctrl + Enter 快速解析")
+                    .size(FS_CAPTION)
                     .color(FAINT),
             );
         });
@@ -1285,14 +1314,23 @@ impl AnyVideoApp {
             } else {
                 let mut selected = self.preview_selected.min(a.variants.len() - 1);
                 self.preview_selected = selected;
-                ui.add_space(14.0);
+                ui.add_space(SP_4);
                 let mut clicked_download = false;
                 let mut clicked_copy = false;
                 let mut clicked_open_thunder = false;
                 let mut clicked_export = false;
                 let mut goto_settings = false;
 
-                theme::card(ui, |ui| {
+                // 预览卡出现淡入（以视频 URL 作为动画 id，换一条链接重新淡入）
+                let appear = theme::anim_bool(
+                    ctx,
+                    egui::Id::new(("preview_appear", a.webpage_url.as_str())),
+                    true,
+                    theme::T_PAGE,
+                );
+                ui.scope(|ui| {
+                    ui.multiply_opacity(appear);
+                    theme::card(ui, |ui| {
                     ui.horizontal_top(|ui| {
                         let (rect, _) =
                             ui.allocate_exact_size(egui::vec2(224.0, 126.0), egui::Sense::hover());
@@ -1302,7 +1340,7 @@ impl AnyVideoApp {
                             // 1. 固定 224×126 的封面区域：圆角底 + 按原图宽高比等比缩放并居中的封面（如 270×393 竖版不变形）。
                             // 用 paint_at 直接绘制而不走 ui.put：put 会分配子区域并推进父级横向排版游标，
                             // 封面等比缩小后游标被拉回封面内部，导致右侧标题/信息文字与封面背景重叠错位。
-                            ui.painter().rect_filled(rect, CornerRadius::same(10), CARD_2);
+                            ui.painter().rect_filled(rect, CornerRadius::same(R_SUBCARD), CARD_2);
                             let src = tex.size_vec2();
                             let fit = if src.x > 0.0 && src.y > 0.0 {
                                 (rect.width() / src.x).min(rect.height() / src.y)
@@ -1312,11 +1350,11 @@ impl AnyVideoApp {
                             let img_size = egui::vec2(src.x * fit, src.y * fit);
                             let img_rect = egui::Rect::from_center_size(rect.center(), img_size);
                             egui::Image::new(egui::load::SizedTexture::new(tex.id(), img_size))
-                                .corner_radius(CornerRadius::same(8))
+                                .corner_radius(CornerRadius::same(R_CONTROL))
                                 .paint_at(ui, img_rect);
                         } else {
                             ui.painter()
-                                .rect_filled(rect, CornerRadius::same(10), CARD_2);
+                                .rect_filled(rect, CornerRadius::same(R_SUBCARD), CARD_2);
                             ui.painter().text(
                                 rect.center(),
                                 Align2::CENTER_CENTER,
@@ -1325,21 +1363,21 @@ impl AnyVideoApp {
                                 } else {
                                     "暂无封面"
                                 },
-                                egui::FontId::proportional(13.0),
+                                egui::FontId::proportional(FS_BODY),
                                 MUTED,
                             );
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(SP_3);
                         ui.vertical(|ui| {
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&a.title)
-                                        .font(bold(18.0))
+                                        .font(bold(FS_TITLE))
                                         .color(Color32::WHITE),
                                 )
                                 .wrap(),
                             );
-                            ui.add_space(4.0);
+                            ui.add_space(SP_1);
                             let mut meta: Vec<String> = Vec::new();
                             meta.push(format!("站点：{}", a.site));
                             if !a.uploader.is_empty() {
@@ -1353,7 +1391,7 @@ impl AnyVideoApp {
                             }
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(meta.join("  ·  ")).size(13.0).color(MUTED),
+                                    RichText::new(meta.join("  ·  ")).size(FS_BODY).color(MUTED),
                                 )
                                 .wrap(),
                             );
@@ -1368,10 +1406,10 @@ impl AnyVideoApp {
                                 stats.push(format!("ID {}", a.video_id));
                             }
                             if !stats.is_empty() {
-                                ui.add_space(2.0);
+                                ui.add_space(SP_1);
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(stats.join("  ·  ")).size(12.5).color(FAINT),
+                                        RichText::new(stats.join("  ·  ")).size(FS_CAPTION).color(FAINT),
                                     )
                                     .wrap(),
                                 );
@@ -1379,39 +1417,19 @@ impl AnyVideoApp {
                         });
                     });
 
-                    let (spec_line, extra_line) = variants::summary_lines(&a);
-                    ui.add_space(8.0);
-                    egui::Frame::new()
-                        .fill(SUCCESS_SOFT)
-                        .corner_radius(CornerRadius::same(8))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(spec_line).size(12.3).color(SUCCESS),
-                                )
-                                .wrap(),
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(extra_line).size(11.8).color(SUCCESS),
-                                )
-                                .wrap(),
-                            );
-                        });
-
+                    // ---- 提示条：常驻一句结论，细则收进「详情」 ----
                     if let Some(notice) = &a.notice {
-                        ui.add_space(10.0);
+                        ui.add_space(SP_3);
                         egui::Frame::new()
                             .fill(WARN_SOFT)
-                            .corner_radius(CornerRadius::same(8))
+                            .corner_radius(CornerRadius::same(R_CONTROL))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(notice).size(12.5).color(WARN),
+                                            RichText::new(notice).size(FS_CAPTION).color(WARN),
                                         )
                                         .wrap(),
                                     );
@@ -1423,17 +1441,18 @@ impl AnyVideoApp {
                     }
 
                     if a.is_bilibili && !self.settings.has_login_state() {
-                        ui.add_space(10.0);
+                        ui.add_space(SP_2);
                         egui::Frame::new()
                             .fill(WARN_SOFT)
-                            .corner_radius(CornerRadius::same(8))
+                            .corner_radius(CornerRadius::same(R_CONTROL))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.horizontal(|ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("当前未配置登录态：B 站匿名一般最高到 1080P，番剧 / 大会员内容只能获取试看片段；1080P 高码率 / 4K / HDR / 杜比视界等档位需导入登录态（部分还需大会员）。")
-                                                .size(12.5)
+                                            RichText::new("未配置登录态：B 站匿名最高 1080P；4K / HDR / 杜比视界等需登录（部分需大会员）。")
+                                                .size(FS_CAPTION)
                                                 .color(WARN),
                                         )
                                         .wrap(),
@@ -1442,64 +1461,94 @@ impl AnyVideoApp {
                                         goto_settings = true;
                                     }
                                 });
+                                theme::disclosure(ui, "preview_anon_limit", "详情", |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("B 站匿名一般最高到 1080P，番剧 / 大会员内容只能获取试看片段；1080P 高码率 / 4K / HDR / 杜比视界等档位需导入登录态（部分还需大会员）。")
+                                                .size(FS_CAPTION)
+                                                .color(MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
                             });
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(SP_3);
                     ui.separator();
-                    ui.add_space(6.0);
+                    ui.add_space(SP_2);
 
+                    // ---- 默认层级：清晰度下拉 + 已选档位一行摘要 ----
+                    let mut res_sel = selected;
+                    let dims = variants::param_dimensions(&a.variants, res_sel);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("下载参数").size(14.0).color(TEXT));
-                        let mut new_sel = selected;
-                        if param_combos(ui, &a.variants, &mut new_sel, "preview") {
-                            selected = new_sel;
-                            self.preview_selected = new_sel;
+                        if let Some(res_dim) = dims.iter().find(|d| d.id == "res") {
+                            if param_combo_one(ui, res_dim, &a.variants, &mut res_sel, "preview") {
+                                selected = res_sel;
+                                self.preview_selected = res_sel;
+                            }
                         }
                         if selected == 0 {
                             theme::pill(ui, "默认最高画质", ACCENT, ACCENT_SOFT);
                         }
                     });
                     let v = &a.variants[selected];
-                    ui.add_space(4.0);
+                    ui.add_space(SP_1);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("已选档位：{}", v.label)).size(12.8).color(TEXT),
+                            RichText::new(format!("已选档位：{}", v.label))
+                                .size(FS_BODY)
+                                .color(TEXT),
                         )
                         .wrap(),
                     );
-                    ui.add(
-                        egui::Label::new(RichText::new(&v.detail).size(12.8).color(MUTED)).wrap(),
-                    );
+
+                    // ---- 高级参数与解析详情：默认收起；批量条目同规则 ----
+                    let adv_sel = selected;
+                    if let Some((changed, sel)) = theme::disclosure(
+                        ui,
+                        ("preview_advanced", a.webpage_url.as_str()),
+                        "高级参数与解析详情",
+                        |ui| {
+                            let mut sel = adv_sel;
+                            let changed = advanced_params_body(ui, &a, &mut sel, "preview_adv");
+                            (changed, sel)
+                        },
+                    ) {
+                        if changed {
+                            selected = sel;
+                            self.preview_selected = sel;
+                        }
+                    }
 
                     if !v.progressive {
-                        ui.add_space(6.0);
+                        ui.add_space(SP_2);
                         ui.add(
                             egui::Label::new(
-                                RichText::new("音视频分离流：一键下载会自动合并为完整成片；迅雷只能收到「视频流 + 音频流」两条链接，且平台校验请求头时可能返回 403。")
-                                    .size(12.5)
+                                RichText::new("音视频分离流：一键下载会自动合并为完整成片；迅雷只能收到视频流 + 音频流两条链接，平台校验请求头时可能返回 403。")
+                                    .size(FS_CAPTION)
                                     .color(WARN),
                             )
                             .wrap(),
                         );
                     } else if v.requires_headers {
-                        ui.add_space(6.0);
+                        ui.add_space(SP_2);
                         ui.add(
                             egui::Label::new(
                                 RichText::new("该档位链接需要平台校验请求头：迅雷下载可能返回 403，建议使用「一键下载」。")
-                                    .size(12.5)
+                                    .size(FS_CAPTION)
                                     .color(WARN),
                             )
                             .wrap(),
                         );
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(SP_3);
                     ui.horizontal(|ui| {
                         if theme::primary_button(ui, "一键下载", true).clicked() {
                             clicked_download = true;
                         }
-                        ui.add_space(2.0);
+                        ui.add_space(SP_1);
                         if theme::secondary_button(ui, "复制迅雷链接", true).clicked() {
                             clicked_copy = true;
                         }
@@ -1516,7 +1565,7 @@ impl AnyVideoApp {
                                         "保存到 {}",
                                         truncate(&self.settings.download_dir, 34)
                                     ))
-                                    .size(12.0)
+                                    .size(FS_CAPTION)
                                     .color(FAINT),
                                 )
                                 .truncate(),
@@ -1556,56 +1605,61 @@ impl AnyVideoApp {
                         } else {
                             "未配置登录态（匿名）".to_string()
                         };
-                        ui.add_space(10.0);
+                        ui.add_space(SP_2);
                         ui.separator();
-                        ui.add_space(6.0);
-                        egui::Frame::new()
-                            .fill(ACCENT_SOFT)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "登录凭据说明 · {}",
-                                            hint.site_label
-                                        ))
-                                        .size(12.8)
-                                        .color(ACCENT),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!("当前：{status_text}"))
-                                            .size(12.5)
-                                            .color(TEXT),
-                                    );
-                                    if theme::small_button(ui, "去设置", true).clicked() {
-                                        goto_settings = true;
-                                    }
-                                });
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "需要粘贴的字段：{}",
-                                            hint.fields.join("、")
-                                        ))
-                                        .size(12.5)
-                                        .color(TEXT),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "获取方式：{}说明：{}",
-                                            hint.how_to, hint.note
-                                        ))
-                                        .size(12.2)
-                                        .color(MUTED),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                        ui.add_space(SP_1);
+                        theme::disclosure(
+                            ui,
+                            ("preview_login_hint", a.webpage_url.as_str()),
+                            "登录凭据说明",
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(ACCENT_SOFT)
+                                    .corner_radius(CornerRadius::same(R_CONTROL))
+                                    .inner_margin(Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · 当前：{status_text}",
+                                                    hint.site_label
+                                                ))
+                                                .size(FS_CAPTION)
+                                                .color(ACCENT),
+                                            );
+                                            if theme::small_button(ui, "去设置", true).clicked()
+                                            {
+                                                goto_settings = true;
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "需要粘贴的字段：{}",
+                                                    hint.fields.join("、")
+                                                ))
+                                                .size(FS_CAPTION)
+                                                .color(TEXT),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "获取方式：{}说明：{}",
+                                                    hint.how_to, hint.note
+                                                ))
+                                                .size(FS_CAPTION)
+                                                .color(MUTED),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            },
+                        );
                     }
+                    });
                 });
 
                 if clicked_download {
@@ -1633,7 +1687,7 @@ impl AnyVideoApp {
 
         // ---- 3. 批量解析队列 ----
         if !self.batch.is_empty() {
-            ui.add_space(16.0);
+            ui.add_space(SP_4);
             let mut actions: Vec<BatchAction> = Vec::new();
             let ready = self
                 .batch
@@ -1643,7 +1697,7 @@ impl AnyVideoApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("批量解析队列（{}）", self.batch.len()))
-                        .font(bold(16.0))
+                        .font(bold(FS_HEADING))
                         .color(Color32::WHITE),
                 );
                 if ready > 0 {
@@ -1671,8 +1725,9 @@ impl AnyVideoApp {
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             for item in self.batch.iter_mut() {
+                let idx = item.index;
                 theme::subcard(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     match &mut item.state {
@@ -1682,7 +1737,7 @@ impl AnyVideoApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("正在解析：{}", item.url))
-                                            .size(13.0)
+                                            .size(FS_BODY)
                                             .color(MUTED),
                                     )
                                     .truncate(),
@@ -1697,7 +1752,7 @@ impl AnyVideoApp {
                                             "解析失败：{}",
                                             truncate(&item.url, 64)
                                         ))
-                                        .size(13.0)
+                                        .size(FS_BODY)
                                         .color(TEXT),
                                     )
                                     .truncate(),
@@ -1709,7 +1764,7 @@ impl AnyVideoApp {
                                 });
                             });
                             ui.add(
-                                egui::Label::new(RichText::new(e.clone()).size(12.5).color(DANGER))
+                                egui::Label::new(RichText::new(e.clone()).size(FS_BODY).color(DANGER))
                                     .wrap(),
                             );
                         }
@@ -1718,7 +1773,7 @@ impl AnyVideoApp {
                                 ui.vertical(|ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&a.title).font(bold(14.0)).color(TEXT),
+                                            RichText::new(&a.title).font(bold(FS_BODY)).color(TEXT),
                                         )
                                         .truncate(),
                                     );
@@ -1729,7 +1784,7 @@ impl AnyVideoApp {
                                     if let Some(d) = a.duration {
                                         meta.push_str(&format!(" · {}", human_duration(d)));
                                     }
-                                    ui.label(RichText::new(meta).size(12.0).color(MUTED));
+                                    ui.label(RichText::new(meta).size(FS_CAPTION).color(MUTED));
                                 });
                                 if theme::small_button(ui, "下载", true).clicked() {
                                     actions.push(BatchAction::Download(item.index));
@@ -1740,22 +1795,58 @@ impl AnyVideoApp {
                             });
                             let sel = a.selected.min(a.variants.len().saturating_sub(1));
                             let mut new_sel = sel;
+                            let dims = variants::param_dimensions(&a.variants, new_sel);
                             ui.horizontal_wrapped(|ui| {
-                                param_combos(
-                                    ui,
-                                    &a.variants,
-                                    &mut new_sel,
-                                    &format!("batch_{}", item.index),
-                                );
+                                if let Some(res_dim) = dims.iter().find(|d| d.id == "res") {
+                                    param_combo_one(
+                                        ui,
+                                        res_dim,
+                                        &a.variants,
+                                        &mut new_sel,
+                                        &format!("batch_{}", idx),
+                                    );
+                                }
+                                if new_sel == 0 {
+                                    theme::pill(ui, "默认最高画质", ACCENT, ACCENT_SOFT);
+                                }
                             });
-                            a.selected = new_sel;
-                            ui.label(
-                                RichText::new(&a.variants[new_sel].label).size(11.8).color(MUTED),
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "已选档位：{}",
+                                        a.variants[new_sel].label
+                                    ))
+                                    .size(FS_CAPTION)
+                                    .color(MUTED),
+                                )
+                                .wrap(),
                             );
+                            // 与预览卡同一套折叠规则：其余联动参数、解析摘要、流明细收进「高级参数与解析详情」
+                            let adv_sel = new_sel;
+                            if let Some((changed, sel2)) = theme::disclosure(
+                                ui,
+                                ("batch_advanced", idx),
+                                "高级参数与解析详情",
+                                |ui| {
+                                    let mut sel = adv_sel;
+                                    let changed = advanced_params_body(
+                                        ui,
+                                        a,
+                                        &mut sel,
+                                        &format!("batch_{idx}_adv"),
+                                    );
+                                    (changed, sel)
+                                },
+                            ) {
+                                if changed {
+                                    new_sel = sel2;
+                                }
+                            }
+                            a.selected = new_sel;
                         }
                     }
                 });
-                ui.add_space(6.0);
+                ui.add_space(SP_2);
             }
             let mut remove_indexes: Vec<usize> = Vec::new();
             for act in actions {
@@ -1783,7 +1874,7 @@ impl AnyVideoApp {
         }
 
         // ---- 4. 下载任务 / 历史 ----
-        ui.add_space(18.0);
+        ui.add_space(SP_4);
         let tasks_snapshot: Vec<Task> = self.store.lock().unwrap().tasks.clone();
         let mut actions: Vec<TaskAction> = Vec::new();
         let mut clear_terminal = false;
@@ -1792,7 +1883,7 @@ impl AnyVideoApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("下载任务")
-                    .font(bold(16.0))
+                    .font(bold(FS_HEADING))
                     .color(Color32::WHITE),
             );
             if !tasks_snapshot.is_empty() {
@@ -1809,19 +1900,19 @@ impl AnyVideoApp {
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(SP_1);
 
         if tasks_snapshot.is_empty() {
             theme::card(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("三步开始下载").font(bold(15.0)).color(TEXT));
-                ui.add_space(4.0);
+                ui.label(RichText::new("三步开始下载").font(bold(FS_HEADING)).color(TEXT));
+                ui.add_space(SP_1);
                 for line in [
                     "1   在上方粘贴视频链接（或直接点「读取剪贴板」），点击「解析链接」",
                     "2   确认视频信息并选择画质档位（默认已选中最高画质）",
                     "3   点「一键下载」保存到本地；需要交给迅雷时点「复制迅雷链接」或「导出 .txt」",
                 ] {
-                    ui.add(egui::Label::new(RichText::new(line).size(13.0).color(MUTED)).wrap());
+                    ui.add(egui::Label::new(RichText::new(line).size(FS_BODY).color(MUTED)).wrap());
                 }
             });
         }
@@ -1836,7 +1927,7 @@ impl AnyVideoApp {
                             } else {
                                 t.title.clone()
                             })
-                            .font(bold(14.5))
+                            .font(bold(FS_BODY))
                             .color(TEXT),
                         )
                         .wrap(),
@@ -1850,19 +1941,26 @@ impl AnyVideoApp {
                 if !t.uploader.is_empty() {
                     sub.push_str(&format!("  ·  {}", t.uploader));
                 }
-                ui.add(egui::Label::new(RichText::new(sub).size(12.0).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(sub).size(FS_CAPTION).color(MUTED)).wrap());
 
                 match t.status {
                     TaskStatus::Running | TaskStatus::Merging => {
-                        ui.add_space(6.0);
+                        ui.add_space(SP_2);
                         let frac = t.progress.clamp(0.0, 1.0);
+                        // 进度条数值平滑过渡（减少动效时直接跳到目标值）
+                        let frac_anim = theme::anim_value(
+                            ctx,
+                            egui::Id::new(("task_progress", t.id)),
+                            frac,
+                            theme::T_CONTENT,
+                        );
                         ui.add(
-                            egui::ProgressBar::new(frac)
+                            egui::ProgressBar::new(frac_anim)
                                 .desired_height(8.0)
                                 .fill(ACCENT)
                                 .corner_radius(CornerRadius::same(4)),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(SP_1);
                         let mut parts: Vec<String> = Vec::new();
                         parts.push(format!("{:.1}%", frac * 100.0));
                         if !t.stage_text.is_empty() {
@@ -1881,15 +1979,15 @@ impl AnyVideoApp {
                         if let Some(eta) = t.eta_secs {
                             parts.push(format!("剩余 {}", human_duration(eta)));
                         }
-                        ui.label(RichText::new(parts.join("  ·  ")).size(12.5).color(MUTED));
+                        ui.label(RichText::new(parts.join("  ·  ")).size(FS_BODY).color(MUTED));
                     }
                     TaskStatus::Failed => {
                         if let Some(e) = &t.error {
-                            ui.add_space(4.0);
+                            ui.add_space(SP_1);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("失败原因：{e}"))
-                                        .size(12.5)
+                                        .size(FS_BODY)
                                         .color(DANGER),
                                 )
                                 .wrap(),
@@ -1907,33 +2005,33 @@ impl AnyVideoApp {
                         if let Some(p) = &t.file_path {
                             info.push(p.clone());
                         }
-                        ui.add_space(4.0);
+                        ui.add_space(SP_1);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(info.join("  ·  ")).size(12.0).color(MUTED),
+                                RichText::new(info.join("  ·  ")).size(FS_CAPTION).color(MUTED),
                             )
                             .truncate(),
                         );
                     }
                     TaskStatus::Canceled => {
-                        ui.add_space(4.0);
+                        ui.add_space(SP_1);
                         ui.label(
                             RichText::new("任务已取消，可点击「重试」断点续传")
-                                .size(12.0)
+                                .size(FS_CAPTION)
                                 .color(MUTED),
                         );
                     }
                     TaskStatus::Queued => {
-                        ui.add_space(4.0);
+                        ui.add_space(SP_1);
                         ui.label(
                             RichText::new("排队中，等待空闲下载位…")
-                                .size(12.0)
+                                .size(FS_CAPTION)
                                 .color(MUTED),
                         );
                     }
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(SP_2);
                 ui.horizontal(|ui| match t.status {
                     TaskStatus::Queued | TaskStatus::Running | TaskStatus::Merging => {
                         if theme::small_button(ui, "取消", true).clicked() {
@@ -1966,12 +2064,12 @@ impl AnyVideoApp {
                             actions.push(TaskAction::Remove(t.id));
                         }
                         if !file_exists {
-                            ui.label(RichText::new("文件已被移动或删除").size(12.0).color(WARN));
+                            ui.label(RichText::new("文件已被移动或删除").size(FS_CAPTION).color(WARN));
                         }
                     }
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
         }
 
         if clear_terminal {
@@ -1996,14 +2094,14 @@ impl AnyVideoApp {
             ui.add(
                 egui::Label::new(
                     RichText::new("B 站等平台对未登录用户只开放部分档位：匿名通常最高 1080P，1080P 高码率 / 4K / HDR / 杜比视界等需要登录态（部分还需大会员）。")
-                        .size(12.5)
+                        .size(FS_BODY)
                         .color(MUTED),
                 )
                 .wrap(),
             );
-            ui.add_space(8.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("从浏览器读取").size(13.5).color(TEXT));
+                ui.label(RichText::new("从浏览器读取").size(FS_BODY).color(TEXT));
                 let mut browser = self.settings.browser.clone();
                 let label = match browser.as_str() {
                     "edge" => "Microsoft Edge",
@@ -2030,20 +2128,20 @@ impl AnyVideoApp {
                 }
                 ui.label(
                     RichText::new("由 yt-dlp 直接读取本机浏览器 Cookie")
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.label(
                 RichText::new("粘贴 Cookie（优先于浏览器读取）")
-                    .size(13.5)
+                    .size(FS_BODY)
                     .color(TEXT),
             );
             egui::Frame::new()
                 .fill(INPUT_BG)
                 .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(10))
+                .corner_radius(CornerRadius::same(R_CONTROL))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     let resp = ui.add(
@@ -2052,20 +2150,20 @@ impl AnyVideoApp {
                             .desired_width(f32::INFINITY)
                             .frame(false)
                             .hint_text(
-                                RichText::new("粘贴 Cookie 字符串（如 SESSDATA=xxx; bili_jct=xxx），也支持 Netscape 格式的 cookies.txt 全文")
-                                    .color(Color32::from_rgb(0x5E, 0x67, 0x7C)),
+                                RichText::new("粘贴 Cookie 字符串（如 SESSDATA=xxx; bili_jct=xxx）或 Netscape cookies.txt 全文")
+                                    .color(PLACEHOLDER),
                             )
-                            .font(egui::FontId::proportional(13.0)),
+                            .font(egui::FontId::proportional(FS_BODY)),
                     );
                     if resp.changed() {
                         changed = true;
                     }
                 });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("当前生效：{}", self.settings.login_mode_text()))
-                        .size(12.5)
+                        .size(FS_BODY)
                         .color(if self.settings.has_login_state() {
                             SUCCESS
                         } else {
@@ -2079,22 +2177,22 @@ impl AnyVideoApp {
                     changed = true;
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.separator();
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("启动自检").size(13.5).color(TEXT));
+                ui.label(RichText::new("启动自检").size(FS_BODY).color(TEXT));
                 info_icon(ui, "settings_session", None);
                 if self.session.checking {
                     ui.spinner();
-                    ui.label(RichText::new("检测中…").size(12.0).color(MUTED));
+                    ui.label(RichText::new("检测中…").size(FS_CAPTION).color(MUTED));
                 } else if theme::small_button(ui, "重新检测", true).clicked() {
                     recheck = true;
                 }
                 if !self.session.checking && self.session.checked_at > 0 {
                     ui.label(
                         RichText::new(format!("上次检测：{}", format_ts(self.session.checked_at)))
-                            .size(11.5)
+                            .size(FS_CAPTION)
                             .color(FAINT),
                     );
                 }
@@ -2114,7 +2212,7 @@ impl AnyVideoApp {
                 ui.add(
                     egui::Label::new(
                         RichText::new(format!("浏览器：{}", browser_parts.join(" · ")))
-                            .size(12.5)
+                            .size(FS_BODY)
                             .color(MUTED),
                     )
                     .wrap(),
@@ -2136,7 +2234,7 @@ impl AnyVideoApp {
                 LoginState::Unknown(_) => ("哔哩哔哩：无法检测登录态".to_string(), WARN),
             };
             ui.add(
-                egui::Label::new(RichText::new(acc_text).size(12.5).color(acc_color)).wrap(),
+                egui::Label::new(RichText::new(acc_text).size(FS_BODY).color(acc_color)).wrap(),
             );
             let mut extra: Vec<String> = Vec::new();
             if !acc.source.is_empty() {
@@ -2151,38 +2249,38 @@ impl AnyVideoApp {
             if !extra.is_empty() {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(extra.join("；")).size(12.0).color(FAINT),
+                        RichText::new(extra.join("；")).size(FS_CAPTION).color(FAINT),
                     )
                     .wrap(),
                 );
             }
-            ui.add_space(4.0);
+            ui.add_space(SP_1);
             ui.add(
                 egui::Label::new(
                     RichText::new("· 运行中的 Chrome / Edge 开启“允许远程调试”后可自动读取 B 站登录态，操作步骤点击“启动自检”旁的信息图标查看。\n· 凭据只保存在本机 %LOCALAPPDATA%\\AnyVideo\\settings.json，不会上传到任何服务器。")
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 )
                 .wrap(),
             );
         });
         self.settings_open[0] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 下载位置（默认折叠）
         let mut open = self.settings_open[1];
         setting_section(ui, &mut open, "下载位置", |ui| {
             ui.label(
                 RichText::new("完成的视频默认保存到这个文件夹；文件名格式：标题 [1080P].mp4，重名自动加序号。")
-                    .size(12.5)
+                    .size(FS_BODY)
                     .color(MUTED),
             );
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.settings.download_dir)
                         .desired_width(520.0)
-                        .font(egui::FontId::proportional(13.5)),
+                        .font(egui::FontId::proportional(FS_BODY)),
                 );
                 if resp.changed() {
                     changed = true;
@@ -2200,7 +2298,7 @@ impl AnyVideoApp {
             });
         });
         self.settings_open[1] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 各站点登录字段（默认折叠）
         let mut open = self.settings_open[2];
@@ -2208,12 +2306,12 @@ impl AnyVideoApp {
             ui.add(
                 egui::Label::new(
                     RichText::new("“粘贴 Cookie”可以只粘某个站点的字段（如 SESSDATA=值; bili_jct=值），也可以粘贴 Netscape cookies.txt 全文；遇到需要登录或会员的内容时按下面列出的字段粘贴，解析后预览卡也会单独说明当前站点要贴什么。")
-                        .size(12.5)
+                        .size(FS_BODY)
                         .color(MUTED),
                 )
                 .wrap(),
             );
-            ui.add_space(4.0);
+            ui.add_space(SP_1);
             for hint in session_mod::SITE_TOKEN_HINTS {
                 ui.add(
                     egui::Label::new(
@@ -2223,7 +2321,7 @@ impl AnyVideoApp {
                             hint.fields.join("、"),
                             hint.note
                         ))
-                        .size(12.2)
+                        .size(FS_CAPTION)
                         .color(TEXT),
                     )
                     .wrap(),
@@ -2231,14 +2329,14 @@ impl AnyVideoApp {
             }
         });
         self.settings_open[2] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 下载与网络（默认折叠）
         let mut open = self.settings_open[3];
         setting_section(ui, &mut open, "下载与网络", |ui| {
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("并发下载数").size(13.5).color(TEXT));
+                ui.label(RichText::new("并发下载数").size(FS_BODY).color(TEXT));
                 let mut conc = self.settings.effective_concurrency();
                 egui::ComboBox::from_id_salt("conc_combo")
                     .width(90.0)
@@ -2254,27 +2352,27 @@ impl AnyVideoApp {
                 }
                 ui.label(
                     RichText::new("同时进行的下载任务数量（1–10，批量下载时生效）")
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("代理").size(13.5).color(TEXT));
+                ui.label(RichText::new("代理").size(FS_BODY).color(TEXT));
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.settings.proxy)
                         .desired_width(360.0)
                         .hint_text("如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080")
-                        .font(egui::FontId::proportional(13.5)),
+                        .font(egui::FontId::proportional(FS_BODY)),
                 );
                 if resp.changed() {
                     changed = true;
                 }
-                ui.label(RichText::new("留空为直连").size(12.0).color(FAINT));
+                ui.label(RichText::new("留空为直连").size(FS_CAPTION).color(FAINT));
             });
         });
         self.settings_open[3] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 下载引擎（默认折叠）
         let tools = self.tools.lock().unwrap().clone();
@@ -2286,12 +2384,12 @@ impl AnyVideoApp {
             ui.add(
                 egui::Label::new(
                     RichText::new("解析与音视频合并由程序托管的 yt-dlp.exe 与 ffmpeg.exe 完成，无需自行安装；缺失时自动补下载，yt-dlp 可一键更新以适配站点变化。")
-                        .size(12.5)
+                        .size(FS_BODY)
                         .color(MUTED),
                 )
                 .wrap(),
             );
-            ui.add_space(8.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 theme::pill(
                     ui,
@@ -2313,7 +2411,7 @@ impl AnyVideoApp {
                 );
                 ui.label(
                     RichText::new(tools.yt_dlp_version.clone().unwrap_or_default())
-                        .size(13.0)
+                        .size(FS_BODY)
                         .color(TEXT),
                 );
                 ui.add(
@@ -2325,13 +2423,13 @@ impl AnyVideoApp {
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_default(),
                         )
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                     )
                     .truncate(),
                 );
             });
-            ui.add_space(4.0);
+            ui.add_space(SP_1);
             ui.horizontal(|ui| {
                 theme::pill(
                     ui,
@@ -2360,20 +2458,20 @@ impl AnyVideoApp {
                                 .map(|p| p.display().to_string())
                                 .unwrap_or_default(),
                         )
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                     )
                     .truncate(),
                 );
             });
             if busy {
-                ui.add_space(6.0);
+                ui.add_space(SP_2);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new(&tools.status).size(12.5).color(WARN));
+                    ui.label(RichText::new(&tools.status).size(FS_BODY).color(WARN));
                 });
             }
-            ui.add_space(8.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 if theme::secondary_button(ui, "检查 yt-dlp 更新", !busy).clicked() {
                     update = true;
@@ -2387,32 +2485,32 @@ impl AnyVideoApp {
                     open_folder(&dir.to_string_lossy());
                 }
             });
-            ui.add_space(6.0);
+            ui.add_space(SP_2);
             egui::CollapsingHeader::new(
                 RichText::new("高级：手动指定引擎路径（留空使用自带 bin 目录）")
-                    .size(13.0)
+                    .size(FS_BODY)
                     .color(MUTED),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("yt-dlp.exe").size(13.0).color(MUTED));
+                    ui.label(RichText::new("yt-dlp.exe").size(FS_BODY).color(MUTED));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.settings.yt_dlp_path)
                             .desired_width(480.0)
                             .hint_text("例如 D:\\Tools\\yt-dlp.exe")
-                            .font(egui::FontId::proportional(13.0)),
+                            .font(egui::FontId::proportional(FS_BODY)),
                     );
                     if resp.changed() {
                         changed = true;
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("FFmpeg 目录").size(13.0).color(MUTED));
+                    ui.label(RichText::new("FFmpeg 目录").size(FS_BODY).color(MUTED));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.settings.ffmpeg_dir)
                             .desired_width(480.0)
                             .hint_text("包含 ffmpeg.exe 的目录，例如 D:\\Tools\\ffmpeg\\bin")
-                            .font(egui::FontId::proportional(13.0)),
+                            .font(egui::FontId::proportional(FS_BODY)),
                     );
                     if resp.changed() {
                         changed = true;
@@ -2420,13 +2518,13 @@ impl AnyVideoApp {
                 });
                 ui.label(
                     RichText::new("修改后点击上方「重新检测引擎」生效")
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 );
             });
         });
         self.settings_open[4] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 支持的视频网站（默认折叠）
         let mut open = self.settings_open[5];
@@ -2434,27 +2532,27 @@ impl AnyVideoApp {
             ui.add(
                 egui::Label::new(
                     RichText::new("软件不维护固定白名单，解析能力来自托管引擎 yt-dlp；以下为当前随包引擎内置的常见平台。")
-                        .size(11.5)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 )
                 .wrap(),
             );
-            ui.add_space(4.0);
+            ui.add_space(SP_1);
             site_line(ui, "国内", crate::sites::DOMESTIC_SITES);
             site_line(ui, "海外", crate::sites::OVERSEAS_SITES);
             site_line(ui, "通用", crate::sites::GENERIC_SITES);
-            ui.add_space(2.0);
+            ui.add_space(SP_1);
             ui.add(
                 egui::Label::new(
                     RichText::new(crate::sites::SUPPORT_NOTE)
-                        .size(10.8)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 )
                 .wrap(),
             );
         });
         self.settings_open[5] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 软件更新（默认折叠）
         let update_phase = self.update_phase.clone();
@@ -2467,12 +2565,12 @@ impl AnyVideoApp {
             ui.add(
                 egui::Label::new(
                     RichText::new("本体更新（Application Update）只替换 AnyVideo.exe，不触碰 bin 引擎、使用说明与下载数据；引擎更新请使用上方「下载引擎」。")
-                        .size(12.5)
+                        .size(FS_BODY)
                         .color(MUTED),
                 )
                 .wrap(),
             );
-            ui.add_space(8.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 if version::IS_RELEASE_BUILD {
                     theme::pill(
@@ -2485,22 +2583,22 @@ impl AnyVideoApp {
                     theme::pill(ui, "开发构建", WARN, WARN_SOFT);
                     ui.label(
                         RichText::new(version::BUILD_VERSION)
-                            .size(13.0)
+                            .size(FS_BODY)
                             .color(TEXT),
                     );
                 }
                 match &update_phase {
                     UpdatePhase::Idle => {
-                        ui.label(RichText::new("尚未检查更新").size(12.5).color(MUTED));
+                        ui.label(RichText::new("尚未检查更新").size(FS_BODY).color(MUTED));
                     }
                     UpdatePhase::Checking => {
                         ui.spinner();
-                        ui.label(RichText::new("正在检查更新…").size(12.5).color(WARN));
+                        ui.label(RichText::new("正在检查更新…").size(FS_BODY).color(WARN));
                     }
                     UpdatePhase::UpToDate => {
                         ui.label(
                             RichText::new("当前已是最新版本")
-                                .size(12.5)
+                                .size(FS_BODY)
                                 .color(SUCCESS),
                         );
                     }
@@ -2508,19 +2606,19 @@ impl AnyVideoApp {
                         if let Some(rel) = &self.update_release {
                             ui.label(
                                 RichText::new(format!("发现新版本 v{}", rel.version))
-                                    .size(13.0)
+                                    .size(FS_BODY)
                                     .color(ACCENT),
                             );
                         }
                     }
                     UpdatePhase::Downloading => {
                         ui.spinner();
-                        ui.label(RichText::new("正在下载新版本…").size(12.5).color(WARN));
+                        ui.label(RichText::new("正在下载新版本…").size(FS_BODY).color(WARN));
                     }
                     UpdatePhase::Failed(e) => {
                         ui.label(
                             RichText::new(format!("检查失败：{e}"))
-                                .size(12.5)
+                                .size(FS_BODY)
                                 .color(DANGER),
                         );
                     }
@@ -2530,16 +2628,16 @@ impl AnyVideoApp {
             if update_phase == UpdatePhase::Available {
                 if let Some(rel) = self.update_release.clone() {
                     if let Some(err) = &self.update_error {
-                        ui.add_space(4.0);
+                        ui.add_space(SP_1);
                         ui.add(
                             egui::Label::new(
-                                RichText::new(err).size(12.5).color(DANGER),
+                                RichText::new(err).size(FS_BODY).color(DANGER),
                             )
                             .wrap(),
                         );
                     }
                     if !rel.notes.trim().is_empty() {
-                        ui.add_space(6.0);
+                        ui.add_space(SP_2);
                         egui::Frame::new()
                             .fill(INPUT_BG)
                             .stroke(Stroke::new(1.0_f32, BORDER))
@@ -2553,7 +2651,7 @@ impl AnyVideoApp {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(rel.notes.trim())
-                                                    .size(12.0)
+                                                    .size(FS_CAPTION)
                                                     .color(MUTED),
                                             )
                                             .wrap(),
@@ -2561,7 +2659,7 @@ impl AnyVideoApp {
                                     });
                             });
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(SP_2);
                     ui.horizontal(|ui| {
                         if theme::primary_button(
                             ui,
@@ -2575,7 +2673,7 @@ impl AnyVideoApp {
                         if !version::IS_RELEASE_BUILD {
                             ui.label(
                                 RichText::new("开发构建不提供一键安装，请前往 Release 页面手动下载")
-                                    .size(12.0)
+                                    .size(FS_CAPTION)
                                     .color(FAINT),
                             );
                         }
@@ -2602,24 +2700,30 @@ impl AnyVideoApp {
                         ),
                         None => format!("正在下载 v{}：{}", rel.version, human_bytes(done as f64)),
                     };
-                    ui.add_space(6.0);
-                    ui.label(RichText::new(detail).size(12.5).color(WARN));
-                    ui.add_space(2.0);
+                    ui.add_space(SP_2);
+                    ui.label(RichText::new(detail).size(FS_BODY).color(WARN));
+                    ui.add_space(SP_1);
+                    let frac_anim = theme::anim_value(
+                        ctx,
+                        egui::Id::new("update_download_progress"),
+                        frac,
+                        theme::T_CONTENT,
+                    );
                     ui.add(
-                        egui::ProgressBar::new(frac)
+                        egui::ProgressBar::new(frac_anim)
                             .desired_width(420.0)
                             .show_percentage(),
                     );
-                    ui.add_space(2.0);
+                    ui.add_space(SP_1);
                     ui.label(
                         RichText::new("下载完成后会自动退出、替换 AnyVideo.exe 并重新启动。")
-                            .size(12.0)
+                            .size(FS_CAPTION)
                             .color(FAINT),
                     );
                 }
             }
 
-            ui.add_space(8.0);
+            ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 if theme::secondary_button(ui, "检查更新", !update_busy).clicked() {
                     check_update = true;
@@ -2630,7 +2734,7 @@ impl AnyVideoApp {
                     egui::Checkbox::new(
                         &mut auto,
                         RichText::new("启动时自动检查更新（每天最多一次）")
-                            .size(12.5)
+                            .size(FS_BODY)
                             .color(MUTED),
                     ),
                 );
@@ -2641,14 +2745,14 @@ impl AnyVideoApp {
                 if !version::IS_RELEASE_BUILD {
                     ui.label(
                         RichText::new("仅正式发布构建启用自动检查与一键安装")
-                            .size(11.5)
+                            .size(FS_CAPTION)
                             .color(FAINT),
                     );
                 }
             });
         });
         self.settings_open[6] = open;
-        ui.add_space(12.0);
+        ui.add_space(SP_3);
 
         // 关于（默认折叠）
         let mut open = self.settings_open[7];
@@ -2658,22 +2762,22 @@ impl AnyVideoApp {
                     "AnyVideo {}  ·  基于 Rust + egui  ·  托管引擎 yt-dlp / FFmpeg",
                     version::BUILD_VERSION
                 ))
-                .size(13.0)
+                .size(FS_BODY)
                 .color(TEXT),
             );
             ui.add(
                 egui::Label::new(
                     RichText::new("本工具仅供个人学习与备份已获授权访问的内容，请遵守各平台服务条款与版权法规，勿用于侵权用途。")
-                        .size(12.5)
+                        .size(FS_BODY)
                         .color(MUTED),
                 )
                 .wrap(),
             );
-            ui.add_space(4.0);
+            ui.add_space(SP_1);
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new(format!("数据目录：{}", self.data_dir.display()))
-                        .size(12.0)
+                        .size(FS_CAPTION)
                         .color(FAINT),
                 );
                 if theme::small_button(ui, "打开数据目录", true).clicked() {
@@ -2723,22 +2827,36 @@ impl AnyVideoApp {
                             NoticeKind::Success => (SUCCESS, SUCCESS_SOFT, SUCCESS),
                             NoticeKind::Error => (DANGER, DANGER_SOFT, DANGER),
                         };
-                        egui::Frame::new()
-                            .fill(bg)
-                            .stroke(Stroke::new(1.0_f32, border))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.set_max_width(460.0);
-                                let mut rt = RichText::new(&t.text).size(13.0);
-                                rt = if t.kind == NoticeKind::Info {
-                                    rt.color(fg)
-                                } else {
-                                    rt.color(fg)
-                                };
-                                ui.add(egui::Label::new(rt).wrap());
-                            });
-                        ui.add_space(6.0);
+                        // 进出淡入淡出（ease-out）；系统关闭动画时保持常亮
+                        let age = t.created.elapsed().as_secs_f32();
+                        let alpha = if theme::motion_enabled() {
+                            let ease = |x: f32| {
+                                let x = x.clamp(0.0, 1.0);
+                                1.0 - (1.0 - x).powi(3)
+                            };
+                            ease(age / theme::T_TOAST)
+                                * ease((theme::TOAST_LIFETIME - age) / theme::T_TOAST)
+                        } else {
+                            1.0
+                        };
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(alpha);
+                            egui::Frame::new()
+                                .fill(bg)
+                                .stroke(Stroke::new(1.0_f32, border))
+                                .corner_radius(CornerRadius::same(R_SUBCARD))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(460.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&t.text).size(FS_BODY).color(fg),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                        ui.add_space(SP_2);
                     }
                 });
             });
@@ -2788,33 +2906,62 @@ impl eframe::App for AnyVideoApp {
         }
         self.pump_queue(ctx);
         self.toasts
-            .retain(|t| t.created.elapsed().as_secs_f32() < 6.0);
+            .retain(|t| t.created.elapsed().as_secs_f32() < theme::TOAST_LIFETIME);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin {
                 left: 24,
                 right: 24,
                 top: 16,
-                bottom: 10,
+                bottom: 12,
             }))
             .show(ctx, |ui| {
                 self.top_bar(ui);
-                ui.add_space(10.0);
+                ui.add_space(SP_3);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         match self.page {
-                            Page::Download => self.download_page(ui, ctx),
-                            Page::Settings => self.settings_page(ui, ctx),
+                            Page::Download => {
+                                // 页面切换淡入（160ms ease-out；减少动效时即时显示）
+                                let t = theme::anim_bool(
+                                    ctx,
+                                    egui::Id::new("page_fade_download"),
+                                    true,
+                                    theme::T_PAGE,
+                                );
+                                ui.scope(|ui| {
+                                    ui.multiply_opacity(t);
+                                    self.download_page(ui, ctx);
+                                });
+                            }
+                            Page::Settings => {
+                                let t = theme::anim_bool(
+                                    ctx,
+                                    egui::Id::new("page_fade_settings"),
+                                    true,
+                                    theme::T_PAGE,
+                                );
+                                ui.scope(|ui| {
+                                    ui.multiply_opacity(t);
+                                    self.settings_page(ui, ctx);
+                                });
+                            }
                         }
-                        ui.add_space(20.0);
+                        ui.add_space(SP_4);
                     });
             });
 
         self.show_toasts(ctx);
         if !self.toasts.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            // Toast 进出淡入淡出期间按帧刷新；其余时间低频刷新以清理过期 Toast
+            let animating = theme::motion_enabled()
+                && self.toasts.iter().any(|t| {
+                    let age = t.created.elapsed().as_secs_f32();
+                    age < theme::T_TOAST || age > theme::TOAST_LIFETIME - theme::T_TOAST
+                });
+            ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 200 }));
         }
     }
 }
@@ -2838,12 +2985,12 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
     let col = if was_open || resp.hovered() { ACCENT } else { MUTED };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.circle_stroke(rect.center(), 6.6, Stroke::new(1.2_f32, col));
+        painter.circle_stroke(rect.center(), 7.5, Stroke::new(1.2_f32, col));
         painter.text(
-            rect.center() + egui::vec2(0.0, -0.4),
+            rect.center(),
             Align2::CENTER_CENTER,
             "i",
-            egui::FontId::proportional(10.5),
+            egui::FontId::proportional(FS_CAPTION),
             col,
         );
     }
@@ -2874,8 +3021,8 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
             egui::Frame::new()
                 .fill(CARD)
                 .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(Margin::same(14))
+                .corner_radius(CornerRadius::same(R_CARD))
+                .inner_margin(Margin::same(16))
                 .shadow(egui::epaint::Shadow {
                     offset: [0, 4],
                     blur: 18,
@@ -2886,13 +3033,13 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
                     ui.set_width(popup_w);
                     ui.label(
                         RichText::new("获取 B 站登录态的操作步骤")
-                            .font(bold(13.5))
+                            .font(bold(FS_BODY))
                             .color(Color32::WHITE),
                     );
                     ui.add(
                         egui::Label::new(
                             RichText::new("1. 在浏览器地址栏打开以下地址，勾选“Allow remote debugging for this browser instance”（立即生效，重启后保留）：")
-                                .size(12.5)
+                                .size(FS_BODY)
                                 .color(TEXT),
                         )
                         .wrap(),
@@ -2902,7 +3049,7 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
                     ui.add(
                         egui::Label::new(
                             RichText::new("2. 回到 AnyVideo 重新粘贴 B 站链接；浏览器弹出“允许远程调试”提示时点“允许”。")
-                                .size(12.5)
+                                .size(FS_BODY)
                                 .color(TEXT),
                         )
                         .wrap(),
@@ -2910,14 +3057,14 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
                     ui.add(
                         egui::Label::new(
                             RichText::new("备选：设置 → 登录态 → 粘贴 Cookie，粘贴 F12 → 应用 → Cookie 中的 SESSDATA=值; bili_jct=值；或关闭浏览器后点“重新检测”。")
-                                .size(12.0)
+                                .size(FS_CAPTION)
                                 .color(MUTED),
                         )
                         .wrap(),
                     );
                     if let Some(line) = extra {
                         ui.add(
-                            egui::Label::new(RichText::new(line).size(12.0).color(FAINT)).wrap(),
+                            egui::Label::new(RichText::new(line).size(FS_CAPTION).color(FAINT)).wrap(),
                         );
                     }
                 });
@@ -2941,14 +3088,14 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
 /// 弹出面板里的一行：浏览器名 + 配置地址 + 复制小图标（点击复制，随后显示“已复制”）
 fn debug_url_row(ui: &mut Ui, label: &str, url: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(MUTED));
+        ui.label(RichText::new(label).size(FS_CAPTION).color(MUTED));
         egui::Frame::new()
             .fill(INPUT_BG)
             .stroke(Stroke::new(1.0_f32, BORDER))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(8, 3))
+            .corner_radius(CornerRadius::same(R_CONTROL))
+            .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.label(RichText::new(url).size(12.0).color(TEXT).monospace());
+                ui.label(RichText::new(url).size(FS_CAPTION).color(TEXT).monospace());
             });
         let copy_key = egui::Id::new("info_popup_copied_url");
         if copy_icon_button(ui).clicked() {
@@ -2963,7 +3110,7 @@ fn debug_url_row(ui: &mut Ui, label: &str, url: &str) {
         let copied = ui.memory(|m| m.data.get_temp::<(String, std::time::Instant)>(copy_key));
         if let Some((u, t)) = copied {
             if u == url && t.elapsed().as_secs_f32() < 1.6 {
-                ui.label(RichText::new("已复制").size(11.5).color(SUCCESS));
+                ui.label(RichText::new("已复制").size(FS_CAPTION).color(SUCCESS));
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(200));
             }
@@ -2999,49 +3146,49 @@ fn copy_icon_button(ui: &mut Ui) -> egui::Response {
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    resp.on_hover_text(RichText::new("复制").size(11.5).color(TEXT))
+    resp.on_hover_text(RichText::new("复制").size(FS_CAPTION).color(TEXT))
 }
 
-/// 设置页的可折叠分栏：标题行整行可点击展开/收起，默认折叠（open = false）
+/// 设置页的可折叠分栏：标题行整行可点击展开 / 收起，默认折叠（open = false）；
+/// 展开 / 收起带高度过渡（由 egui CollapsingState 缓存高度驱动，受 style.animation_time 与减少动效控制）
 fn setting_section(ui: &mut Ui, open: &mut bool, title: &str, add_contents: impl FnOnce(&mut Ui)) {
-    theme::card(ui, |ui| {
+    let id = ui.make_persistent_id(("settings_section", title));
+    let resp = theme::card(ui, |ui| {
         ui.set_min_width(ui.available_width());
-        let resp = ui
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        state.set_open(*open);
+        let openness = state.openness(ui.ctx());
+        let row = ui
             .horizontal(|ui| {
-                // 自绘折叠三角，避免依赖字体里的箭头字形
+                // 自绘折叠三角（随展开角度旋转），避免依赖字体里的箭头字形
                 let (tri_rect, _) =
                     ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                let hovered = ui.rect_contains_pointer(tri_rect);
-                let col = if hovered { ACCENT } else { MUTED };
                 let c = tri_rect.center();
-                let pts = if *open {
-                    vec![
-                        c + egui::vec2(-5.0, -2.5),
-                        c + egui::vec2(5.0, -2.5),
-                        c + egui::vec2(0.0, 3.5),
-                    ]
-                } else {
-                    vec![
-                        c + egui::vec2(-2.5, -5.0),
-                        c + egui::vec2(-2.5, 5.0),
-                        c + egui::vec2(3.5, 0.0),
-                    ]
-                };
+                let rot = egui::emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
+                let pts: Vec<egui::Pos2> = [
+                    egui::vec2(-2.5, -5.0),
+                    egui::vec2(-2.5, 5.0),
+                    egui::vec2(3.5, 0.0),
+                ]
+                .iter()
+                .map(|p| c + rot * *p)
+                .collect();
                 ui.painter()
-                    .add(egui::Shape::convex_polygon(pts, col, Stroke::NONE));
-                ui.label(RichText::new(title).font(bold(16.0)).color(Color32::WHITE));
+                    .add(egui::Shape::convex_polygon(pts, MUTED, Stroke::NONE));
+                ui.label(RichText::new(title).font(bold(FS_HEADING)).color(Color32::WHITE));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(if *open { "点击收起" } else { "点击展开" })
-                            .size(11.5)
+                        RichText::new(if openness > 0.5 { "点击收起" } else { "点击展开" })
+                            .size(FS_CAPTION)
                             .color(FAINT),
                     );
                 });
             })
             .response;
         let click = ui.interact(
-            resp.rect.expand2(egui::vec2(0.0, 5.0)),
-            ui.make_persistent_id(("settings_section_toggle", title)),
+            row.rect.expand2(egui::vec2(0.0, 6.0)),
+            id.with("toggle"),
             egui::Sense::click(),
         );
         if click.hovered() {
@@ -3049,46 +3196,107 @@ fn setting_section(ui: &mut Ui, open: &mut bool, title: &str, add_contents: impl
         }
         if click.clicked() {
             *open = !*open;
+            state.set_open(*open);
         }
-        if *open {
-            ui.add_space(8.0);
+        state.show_body_unindented(ui, |ui| {
+            ui.add_space(SP_2);
             add_contents(ui);
-        }
+        });
     });
+    // 悬停 / 聚焦时强调卡片描边：平时为弱描边，靠底色明度差分层
+    let rect = resp.response.rect;
+    let hovered = ui.rect_contains_pointer(rect);
+    let hover = theme::anim_bool(ui.ctx(), id.with("hover"), hovered, theme::T_MICRO);
+    if hover > 0.01 {
+        let sc = theme::lerp_color(theme::CARD_BORDER, theme::ACCENT, hover * 0.55);
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(theme::R_CARD),
+            Color32::TRANSPARENT,
+            Stroke::new(1.0_f32, sc),
+            egui::StrokeKind::Inside,
+        );
+    }
 }
 
-/// 渲染解析结果的可选下载参数下拉框（清晰度 / 视频编码 / 视频格式 / 帧率 / 动态范围 / 下载形态）；
-/// 返回 true 表示选择发生变化，新下标写回 selected
-fn param_combos(ui: &mut Ui, variants: &[Variant], selected: &mut usize, id_salt: &str) -> bool {
+/// 渲染单个参数维度的下拉框（清晰度 / 视频编码 / 视频格式 / 帧率 / 动态范围 / 下载形态）；
+/// 选择变化时写回 selected 并返回 true
+fn param_combo_one(
+    ui: &mut Ui,
+    d: &variants::ParamDim,
+    variants: &[Variant],
+    selected: &mut usize,
+    id_salt: &str,
+) -> bool {
     let mut changed = false;
-    let dims = variants::param_dimensions(variants, *selected);
-    for d in &dims {
-        ui.label(RichText::new(d.title).size(12.3).color(MUTED));
-        let width = match d.id {
-            "res" => 82.0,
-            "form" => 176.0,
-            _ => 104.0,
-        };
-        egui::ComboBox::from_id_salt(format!("{id_salt}_param_{}", d.id))
-            .width(width)
-            .selected_text(RichText::new(&d.selected).size(12.5).color(TEXT))
-            .show_ui(ui, |ui| {
-                for opt in &d.options {
-                    let is_cur = opt == &d.selected;
-                    if ui
-                        .selectable_label(is_cur, RichText::new(opt).size(12.3))
-                        .clicked()
-                        && !is_cur
+    ui.label(RichText::new(d.title).size(FS_CAPTION).color(MUTED));
+    let width = match d.id {
+        "res" => 82.0,
+        "form" => 176.0,
+        _ => 104.0,
+    };
+    egui::ComboBox::from_id_salt(format!("{id_salt}_param_{}", d.id))
+        .width(width)
+        .selected_text(RichText::new(&d.selected).size(FS_BODY).color(TEXT))
+        .show_ui(ui, |ui| {
+            for opt in &d.options {
+                let is_cur = opt == &d.selected;
+                if ui
+                    .selectable_label(is_cur, RichText::new(opt).size(FS_BODY))
+                    .clicked()
+                    && !is_cur
+                {
+                    if let Some(idx) =
+                        variants::pick_variant_with(variants, *selected, d.id, opt)
                     {
-                        if let Some(idx) =
-                            variants::pick_variant_with(variants, *selected, d.id, opt)
-                        {
-                            *selected = idx;
-                            changed = true;
-                        }
+                        *selected = idx;
+                        changed = true;
                     }
                 }
-            });
+            }
+        });
+    changed
+}
+
+/// 「高级参数与解析详情」折叠区内容（预览卡与批量条目共用）：
+/// 其余联动参数下拉 + 两行绿色解析摘要 + 当前档位流明细
+fn advanced_params_body(ui: &mut Ui, a: &Analysis, selected: &mut usize, id_salt: &str) -> bool {
+    let mut changed = false;
+    let dims = variants::param_dimensions(&a.variants, *selected);
+    ui.horizontal_wrapped(|ui| {
+        for d in dims.iter().filter(|d| d.id != "res") {
+            if param_combo_one(ui, d, &a.variants, selected, id_salt) {
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(SP_2);
+    let (spec_line, extra_line) = variants::summary_lines(a);
+    egui::Frame::new()
+        .fill(SUCCESS_SOFT)
+        .corner_radius(CornerRadius::same(R_CONTROL))
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&spec_line).size(FS_CAPTION).color(SUCCESS),
+                )
+                .wrap(),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&extra_line).size(FS_CAPTION).color(SUCCESS),
+                )
+                .wrap(),
+            );
+        });
+    ui.add_space(SP_1);
+    if let Some(v) = a.variants.get(*selected) {
+        ui.add(
+            egui::Label::new(RichText::new(&v.detail).size(FS_CAPTION).color(MUTED))
+                .wrap(),
+        );
     }
     changed
 }
@@ -3097,14 +3305,14 @@ fn param_combos(ui: &mut Ui, variants: &[Variant], selected: &mut usize, id_salt
 fn site_line(ui: &mut Ui, tag: &str, text: &str) {
     ui.horizontal_top(|ui| {
         ui.add_space(0.0);
-        ui.label(RichText::new(tag).size(11.0).color(ACCENT));
-        ui.add_space(2.0);
+        ui.label(RichText::new(tag).size(FS_CAPTION).color(ACCENT));
+        ui.add_space(SP_1);
         let avail = (ui.available_width() - 4.0).max(120.0);
         ui.allocate_ui_with_layout(
             egui::vec2(avail, 0.0),
             Layout::top_down(Align::LEFT),
             |ui| {
-                ui.add(egui::Label::new(RichText::new(text).size(11.5).color(MUTED)).wrap());
+                ui.add(egui::Label::new(RichText::new(text).size(FS_CAPTION).color(MUTED)).wrap());
             },
         );
     });

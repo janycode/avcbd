@@ -31,7 +31,7 @@ dirs = "5"
 url = "2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 # 把 assets/icon.ico 作为 PE 图标资源链进 AnyVideo.exe（资源管理器 / 任务栏 / 任务管理器都读取它）
