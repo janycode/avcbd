@@ -131,6 +131,10 @@ pub struct Task {
     pub title: String,
     pub uploader: String,
     pub site: String,
+    /// 任务缩略图地址（来自 Analysis.thumbnail_url，任务行 64×36 小图用）
+    pub thumb_url: Option<String>,
+    /// 任务行规格标签（如 “1080P · HEVC · FFmpeg 合并”），入列时由 Variant 生成
+    pub spec_chip: String,
     pub variant_label: String,
     pub format_selector: String,
     pub height: Option<u32>,
@@ -164,6 +168,8 @@ impl Default for Task {
             title: String::new(),
             uploader: String::new(),
             site: String::new(),
+            thumb_url: None,
+            spec_chip: String::new(),
             variant_label: String::new(),
             format_selector: String::new(),
             height: None,

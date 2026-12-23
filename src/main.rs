@@ -29,8 +29,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AnyVideo · 任意视频下载器")
-            .with_inner_size([1060.0, 840.0])
-            .with_min_inner_size([920.0, 680.0])
+            .with_inner_size([1440.0, 980.0])
+            .with_min_inner_size([1180.0, 760.0])
             .with_icon(icon),
         ..Default::default()
     };

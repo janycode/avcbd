@@ -3,6 +3,7 @@ pub mod cdp;
 pub mod cookies;
 pub mod engine;
 pub mod extractor;
+pub mod icons;
 pub mod models;
 pub mod session;
 pub mod settings;

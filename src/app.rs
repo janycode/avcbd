@@ -1,5 +1,6 @@
 use crate::engine::{self, DownloadJob};
 use crate::extractor::{ExtractContext, ExtractorRegistry};
+use crate::icons::{self, Icon};
 use crate::models::*;
 use crate::session::{self as session_mod, LoginState, SessionStatus, SiteAccount};
 use crate::settings as settings_mod;
@@ -12,8 +13,9 @@ use crate::util::*;
 use crate::variants;
 use crate::version;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Ui,
+    self, Align, Align2, Color32, CornerRadius, Layout, Margin, Pos2, Rect, RichText, Stroke, Ui,
 };
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,6 +72,14 @@ enum TaskAction {
     OpenFolder(String),
 }
 
+/// URL 输入框非空时的即时状态胶囊：图标、键名、值、色组
+struct QuickChip {
+    icon: Icon,
+    key: &'static str,
+    value: String,
+    style: theme::ChipStyle,
+}
+
 pub struct AnyVideoApp {
     settings: Settings,
     store: Arc<Mutex<TaskStore>>,
@@ -114,13 +124,33 @@ pub struct AnyVideoApp {
     /// 最近一次触发探测的 B 站链接，避免输入框每次重绘都重复探测
     url_probe_key: String,
     url_probe_dirty_at: Option<Instant>,
-    /// 设置页各栏的折叠状态（默认全部折叠；每次进入设置页时重置）
-    settings_open: [bool; 8],
+    /// 设置页当前选中的分类下标（默认 0：登录态）
+    settings_tab: usize,
+    /// 底部任务面板是否展开（默认收起；新任务入列时自动展开一次）
+    task_panel_open: bool,
+    /// 当前帧底部任务面板高度，供 Toast 避让
+    task_panel_h: f32,
+    /// 顶栏 Logo 纹理
+    logo_tex: Option<egui::TextureHandle>,
+    /// 窗口极光背景纹理
+    bg_tex: Option<egui::TextureHandle>,
+    /// 任务行小缩略图缓存（key 为 thumb_url，最多 16 张）
+    task_thumbs: HashMap<String, egui::TextureHandle>,
+    task_thumbs_pending: HashSet<String>,
+    task_thumbs_order: Vec<String>,
+    #[cfg(debug_assertions)]
+    snapshot_frames: u32,
 }
 
 impl AnyVideoApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup(&cc.egui_ctx);
+        icons::init(&cc.egui_ctx);
+        // 原生标题栏切换为暗色，与示意图顶部深色标题栏一致
+        cc.egui_ctx
+            .send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
+        let logo_tex = theme::load_logo_texture(&cc.egui_ctx);
+        let bg_tex = Some(theme::make_aurora_texture(&cc.egui_ctx));
         let settings = settings_mod::load_settings();
         let (tx, rx) = mpsc::channel();
         let store = Arc::new(Mutex::new(TaskStore::load()));
@@ -166,13 +196,202 @@ impl AnyVideoApp {
             auto_probe_running: false,
             url_probe_key: String::new(),
             url_probe_dirty_at: None,
-            settings_open: [false; 8],
+            settings_tab: 0,
+            task_panel_open: false,
+            task_panel_h: 0.0,
+            logo_tex,
+            bg_tex,
+            task_thumbs: HashMap::new(),
+            task_thumbs_pending: HashSet::new(),
+            task_thumbs_order: Vec::new(),
+            #[cfg(debug_assertions)]
+            snapshot_frames: 0,
         };
+        // 仅调试构建：本地界面核对模式（注入与设计示意图一致的样例状态并自动截图后退出，不写盘）
+        #[cfg(debug_assertions)]
+        if let Ok(mode) = std::env::var("ANYVIDEO_UI_SNAPSHOT") {
+            app.tools.lock().unwrap().ready = true;
+            if mode != "empty" {
+                app.apply_ui_snapshot_fixture(&cc.egui_ctx);
+            }
+            return app;
+        }
         update_mod::cleanup_leftovers();
         app.spawn_init_tools(&cc.egui_ctx);
         app.maybe_auto_check_update(&cc.egui_ctx);
         app.spawn_session_check(&cc.egui_ctx);
         app
+    }
+
+    /// 仅调试构建：注入界面核对样例状态（全部在内存中，不落盘）
+    #[cfg(debug_assertions)]
+    fn apply_ui_snapshot_fixture(&mut self, ctx: &egui::Context) {
+        self.settings.concurrency = 2;
+        let url = "https://www.bilibili.com/video/BV1VxU8zmEXE/".to_string();
+        self.url_input = url.clone();
+        let cover_url = "snapshot://cover".to_string();
+
+        let mut v0 = snapshot_variant("v0", "1080P · HEVC · 768 kbps · 约 79.6 MB", 1080, "HEVC", 2, 768.0, 162.0, false);
+        v0.video_bytes = Some(71_300_000);
+        v0.audio_bytes = Some(12_100_000);
+        v0.est_bytes = Some(83_470_000);
+        let mut v1 = snapshot_variant("v1", "1080P · H.264 · 1200 kbps · 约 86.0 MB", 1080, "H.264", 1, 1200.0, 128.0, false);
+        v1.video_bytes = Some(77_000_000);
+        v1.audio_bytes = Some(13_000_000);
+        v1.est_bytes = Some(90_180_000);
+        let v2 = snapshot_variant("v2", "720P · H.264 · 600 kbps · 约 43.0 MB", 720, "H.264", 1, 600.0, 0.0, true);
+        let mut v3 = snapshot_variant("v3", "480P · H.264 · 320 kbps · 约 23.0 MB", 480, "H.264", 1, 320.0, 0.0, true);
+        v3.est_bytes = Some(24_100_000);
+        let mut v2m = v2;
+        v2m.est_bytes = Some(45_100_000);
+
+        let analysis = Analysis {
+            url: url.clone(),
+            webpage_url: url.clone(),
+            video_id: "BV1VxU8zmEXE".into(),
+            title: "GPT6.3 Astra回答“人应该怎样度过一生？”竟然如此感性和通透！".into(),
+            uploader: "大咖视野".into(),
+            duration: Some(719.0),
+            extractor_key: "BiliBili".into(),
+            site: "哔哩哔哩".into(),
+            thumbnail_url: Some(cover_url.clone()),
+            view_count: Some(1_204_000),
+            upload_date: Some("2026-12-18".into()),
+            width: Some(1920),
+            height: Some(1080),
+            variants: vec![v0, v1, v2m, v3],
+            selected: 0,
+            is_bilibili: true,
+            best_height: Some(1080),
+            notice: None,
+        };
+        self.preview = Some(analysis);
+        self.preview_selected = 0;
+
+        self.session.bilibili.login = LoginState::LoggedIn {
+            uname: "布衣不藏锋".into(),
+        };
+        self.session.bilibili.vip_label = Some("年度大会员".into());
+        self.auto_login = Some(session_mod::ActiveLogin {
+            browser: session_mod::BrowserKind::Chrome,
+            cookie_line: String::new(),
+            uname: "布衣不藏锋".into(),
+            vip_label: Some("年度大会员".into()),
+        });
+
+        if let Ok(bytes) =
+            std::fs::read(r"D:\code\any-video-can-be-down\docs\design\assets\cover-hd.jpg")
+        {
+            if let Ok(img) = image::load_from_memory(&bytes) {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let make = || {
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+                };
+                let cover =
+                    ctx.load_texture("snapshot-cover", make(), egui::TextureOptions::LINEAR);
+                let thumb =
+                    ctx.load_texture("snapshot-cover-thumb", make(), egui::TextureOptions::LINEAR);
+                self.thumb_key = Some(cover_url.clone());
+                self.thumb_tex = Some(cover);
+                self.task_thumbs.insert(cover_url.clone(), thumb);
+            }
+        }
+
+        let dl_dir = std::env::temp_dir()
+            .join("anyvideo-design-scratch")
+            .join("Downloads")
+            .join("AnyVideo");
+        let _ = std::fs::create_dir_all(&dl_dir);
+        let fname = "深圳湾日落延时摄影 [1080P].mp4";
+        let fpath = dl_dir.join(fname);
+        if !fpath.exists() {
+            let _ = std::fs::write(&fpath, b"snapshot");
+        }
+
+        let mut store = self.store.lock().unwrap();
+        store.tasks.clear();
+        let mut active = Task::default();
+        active.id = 9001;
+        active.title = "GPT6.3 Astra回答“人应该怎样度过一生？”竟然如此感性和通透！".into();
+        active.url = url.clone();
+        active.site = "哔哩哔哩".into();
+        active.uploader = "大咖视野".into();
+        active.variant_label = "1080P · HEVC · 768 kbps · 约 79.6 MB".into();
+        active.spec_chip = "1080P · HEVC · FFmpeg 合并".into();
+        active.height = Some(1080);
+        active.is_progressive = false;
+        active.status = TaskStatus::Running;
+        active.progress = 0.64;
+        active.speed_bps = Some(4_400_000.0);
+        active.eta_secs = Some(7.0);
+        active.downloaded = 53_370_000;
+        active.total = 83_470_000;
+        active.stage_text = "下载中".into();
+        active.thumb_url = Some(cover_url.clone());
+        active.created_at = 1_790_000_000;
+
+        let mut done = Task::default();
+        done.id = 9000;
+        done.title = "深圳湾日落延时摄影｜城市与海".into();
+        done.url = "https://www.bilibili.com/video/BV1snapshot/".into();
+        done.site = "哔哩哔哩".into();
+        done.status = TaskStatus::Done;
+        done.is_progressive = true;
+        done.spec_chip = "1080P · H.264".into();
+        done.height = Some(1080);
+        done.file_size = Some(40_055_000);
+        done.out_dir = dl_dir.to_string_lossy().to_string();
+        done.out_base = "深圳湾日落延时摄影 [1080P]".into();
+        done.file_path = Some(fpath.to_string_lossy().to_string());
+        done.created_at = 1_789_900_000;
+        done.finished_at = Some(1_789_900_000);
+        store.tasks.push(active);
+        store.tasks.push(done);
+        self.task_panel_open = true;
+    }
+
+    /// 仅调试构建：界面核对模式逐帧驱动，第 8 帧请求截图，收到后保存 PNG 并关闭窗口
+    #[cfg(debug_assertions)]
+    fn snapshot_tick(&mut self, ctx: &egui::Context) {
+        if std::env::var("ANYVIDEO_UI_SNAPSHOT").is_err() {
+            return;
+        }
+        let mut shot: Option<std::sync::Arc<egui::ColorImage>> = None;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Screenshot { image, .. } = ev {
+                    shot = Some(image.clone());
+                }
+            }
+        });
+        if let Some(img) = shot {
+            let out = std::env::var("ANYVIDEO_UI_SNAPSHOT_OUT").unwrap_or_else(|_| {
+                std::env::temp_dir()
+                    .join("anyvideo_ui_snapshot.png")
+                    .to_string_lossy()
+                    .to_string()
+            });
+            let mut rgba = Vec::with_capacity(img.size[0] * img.size[1] * 4);
+            for p in &img.pixels {
+                let [r, g, b, a] = p.to_srgba_unmultiplied();
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+            let _ = image::save_buffer(
+                out,
+                &rgba,
+                img.size[0] as u32,
+                img.size[1] as u32,
+                image::ColorType::Rgba8,
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        self.snapshot_frames += 1;
+        if self.snapshot_frames == 40 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        ctx.request_repaint();
     }
 
     fn toast(&mut self, text: impl Into<String>, kind: NoticeKind) {
@@ -283,75 +502,84 @@ impl AnyVideoApp {
     }
 
     /// URL 输入框非空时即时展示：网站名称、登录态、会员状态（不触发解析）
-    fn url_quick_status(&self) -> Option<Vec<(String, Color32, Color32)>> {
+    fn url_quick_status(&self) -> Option<Vec<QuickChip>> {
         let (urls, _) = split_url_lines(&self.url_input);
         let url = urls.first()?;
         let site_label = session_mod::site_label_for_url(url)?;
         let is_bili = site_label == "哔哩哔哩";
-        let (login_text, login_fg, login_bg) = if is_bili {
+        let (login_value, login_style) = if is_bili {
             if let Some(a) = &self.auto_login {
                 (
-                    format!("登录态：已自动获取（{}）", a.browser.label()),
-                    SUCCESS,
-                    SUCCESS_SOFT,
+                    format!("已自动获取 · {}", a.browser.label()),
+                    theme::CHIP_SUCCESS,
                 )
             } else if self.auto_probe_running {
-                ("登录态：正在探测浏览器…".to_string(), ACCENT, ACCENT_SOFT)
+                ("正在探测浏览器…".to_string(), theme::CHIP_ACCENT)
             } else {
                 match &self.session.bilibili.login {
-                    LoginState::Checking => ("登录态：检测中…".to_string(), MUTED, CARD_2),
+                    LoginState::Checking => ("检测中…".to_string(), theme::CHIP_MUTED),
                     LoginState::LoggedIn { uname } => {
                         let who = if uname.is_empty() {
                             String::new()
                         } else {
-                            format!("（{}）", truncate(uname, 12))
+                            format!(" · {}", truncate(uname, 12))
                         };
-                        (format!("登录态：已登录{who}"), SUCCESS, SUCCESS_SOFT)
+                        (format!("已登录{who}"), theme::CHIP_SUCCESS)
                     }
-                    LoginState::NotLoggedIn => ("登录态：未登录（匿名）".to_string(), MUTED, CARD_2),
-                    LoginState::Unknown(_) => ("登录态：无法检测".to_string(), WARN, WARN_SOFT),
+                    LoginState::NotLoggedIn => ("未登录（匿名）".to_string(), theme::CHIP_MUTED),
+                    LoginState::Unknown(_) => ("无法检测".to_string(), theme::CHIP_WARN),
                 }
             }
         } else if !self.settings.cookies_paste.trim().is_empty() {
-            (
-                "登录态：已粘贴 Cookie（未验证）".to_string(),
-                ACCENT,
-                ACCENT_SOFT,
-            )
+            ("已粘贴 Cookie（未验证）".to_string(), theme::CHIP_ACCENT)
         } else if let Some(kind) = session_mod::BrowserKind::from_id(&self.settings.browser) {
             (
-                format!("登录态：从浏览器读取（{}）", kind.label()),
-                ACCENT,
-                ACCENT_SOFT,
+                format!("从浏览器读取 · {}", kind.label()),
+                theme::CHIP_ACCENT,
             )
         } else {
-            ("登录态：未配置（匿名）".to_string(), MUTED, CARD_2)
+            ("未配置（匿名）".to_string(), theme::CHIP_MUTED)
         };
-        let (vip_text, vip_fg, vip_bg) = if is_bili {
+        let (vip_value, vip_style) = if is_bili {
             if let Some(a) = &self.auto_login {
                 match &a.vip_label {
-                    Some(v) => (format!("会员：{v}"), SUCCESS, SUCCESS_SOFT),
-                    None => ("会员：非大会员".to_string(), MUTED, CARD_2),
+                    Some(v) => (v.clone(), theme::CHIP_GOLD),
+                    None => ("非大会员".to_string(), theme::CHIP_MUTED),
                 }
             } else if self.auto_probe_running {
-                ("会员：检测中…".to_string(), MUTED, CARD_2)
+                ("检测中…".to_string(), theme::CHIP_MUTED)
             } else {
                 match &self.session.bilibili.login {
                     LoginState::LoggedIn { .. } => match &self.session.bilibili.vip_label {
-                        Some(v) => (format!("会员：{v}"), SUCCESS, SUCCESS_SOFT),
-                        None => ("会员：非大会员".to_string(), MUTED, CARD_2),
+                        Some(v) => (v.clone(), theme::CHIP_GOLD),
+                        None => ("非大会员".to_string(), theme::CHIP_MUTED),
                     },
-                    LoginState::Checking => ("会员：检测中…".to_string(), MUTED, CARD_2),
-                    _ => ("会员：未检测".to_string(), MUTED, CARD_2),
+                    LoginState::Checking => ("检测中…".to_string(), theme::CHIP_MUTED),
+                    _ => ("未检测".to_string(), theme::CHIP_MUTED),
                 }
             }
         } else {
-            ("会员：暂不支持检测".to_string(), MUTED, CARD_2)
+            ("暂不支持检测".to_string(), theme::CHIP_MUTED)
         };
         Some(vec![
-            (format!("网站：{site_label}"), ACCENT, ACCENT_SOFT),
-            (login_text, login_fg, login_bg),
-            (vip_text, vip_fg, vip_bg),
+            QuickChip {
+                icon: Icon::Tv,
+                key: "网站：",
+                value: site_label,
+                style: theme::CHIP_SITE,
+            },
+            QuickChip {
+                icon: Icon::CheckCircle,
+                key: "登录态：",
+                value: login_value,
+                style: login_style,
+            },
+            QuickChip {
+                icon: Icon::Crown,
+                key: "会员：",
+                value: vip_value,
+                style: vip_style,
+            },
         ])
     }
 
@@ -406,9 +634,9 @@ impl AnyVideoApp {
 
     // ====================== Application Update ======================
 
-    /// 启动时后台静默检查：仅正式构建、开启自动检查且距上次检查满 24 小时
+    /// 启动时后台静默检查：开启自动检查且距上次检查满 24 小时（开发构建与正式构建一致）
     fn maybe_auto_check_update(&mut self, ctx: &egui::Context) {
-        if !version::IS_RELEASE_BUILD || !self.settings.auto_check_update {
+        if !self.settings.auto_check_update {
             return;
         }
         if now_ts() - self.settings.last_update_check < update_mod::DAILY_CHECK_SECS {
@@ -442,13 +670,6 @@ impl AnyVideoApp {
         let Some(release) = self.update_release.clone() else {
             return;
         };
-        if !version::IS_RELEASE_BUILD {
-            self.toast(
-                "开发构建不提供一键安装，请前往 Release 页面手动下载",
-                NoticeKind::Info,
-            );
-            return;
-        }
         if matches!(
             self.update_phase,
             UpdatePhase::Checking | UpdatePhase::Downloading
@@ -542,17 +763,43 @@ impl AnyVideoApp {
                     width,
                     height,
                 } => {
-                    if self.thumb_key.as_deref() == Some(key.as_str()) && width > 0 && height > 0 {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [width as usize, height as usize],
-                            &rgba,
-                        );
-                        let tex =
-                            ctx.load_texture("anyvideo-thumb", img, egui::TextureOptions::LINEAR);
-                        self.thumb_tex = Some(tex);
+                    if width > 0 && height > 0 {
+                        if self.thumb_key.as_deref() == Some(key.as_str()) {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [width as usize, height as usize],
+                                &rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                "anyvideo-thumb",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.thumb_tex = Some(tex);
+                        }
+                        // 任务行小缩略图缓存（最多 16 张，超出按最旧淘汰）
+                        if !self.task_thumbs.contains_key(&key) {
+                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                [width as usize, height as usize],
+                                &rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                "anyvideo-task-thumb",
+                                img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.task_thumbs.insert(key.clone(), tex);
+                            self.task_thumbs_order.push(key.clone());
+                            while self.task_thumbs_order.len() > 16 {
+                                let old = self.task_thumbs_order.remove(0);
+                                self.task_thumbs.remove(&old);
+                            }
+                        }
                     }
+                    self.task_thumbs_pending.remove(&key);
                 }
-                Event::ThumbFailed { .. } => {}
+                Event::ThumbFailed { key } => {
+                    self.task_thumbs_pending.remove(&key);
+                }
                 Event::ToolsChanged => {
                     // 引擎就绪（或更新）后补做一次自检，首次自检时 yt-dlp 可能还没初始化完
                     self.spawn_session_check(ctx);
@@ -685,6 +932,127 @@ impl AnyVideoApp {
             }
             ctx2.request_repaint();
         });
+    }
+
+    /// 任务行小缩略图：缺图且未在途时后台拉取（复用封面抓取与 Event::Thumb 通道）
+    fn ensure_task_thumbs(&mut self, ctx: &egui::Context, tasks: &[Task]) {
+        for t in tasks {
+            let Some(url) = t.thumb_url.clone() else {
+                continue;
+            };
+            if url.is_empty()
+                || self.task_thumbs.contains_key(&url)
+                || self.task_thumbs_pending.contains(&url)
+            {
+                continue;
+            }
+            self.task_thumbs_pending.insert(url.clone());
+            let tx = self.tx.clone();
+            let ctx2 = ctx.clone();
+            let referer = if t.site.contains("哔哩哔哩") {
+                Some("https://www.bilibili.com/".to_string())
+            } else if !t.url.is_empty() {
+                Some(t.url.clone())
+            } else {
+                None
+            };
+            thread::spawn(move || {
+                match fetch_thumb(&url, referer.as_deref()) {
+                    Ok((rgba, w, h)) => {
+                        let _ = tx.send(Event::Thumb {
+                            key: url,
+                            rgba,
+                            width: w,
+                            height: h,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = tx.send(Event::ThumbFailed { key: url });
+                    }
+                }
+                ctx2.request_repaint();
+            });
+        }
+    }
+
+    /// 预览卡封面：投影 + 圆角裁切（16:9 及横幅 cover 居中裁切，竖版 contain 不变形）+ 两个角标
+    fn paint_preview_cover(
+        &self,
+        ui: &mut Ui,
+        rect: egui::Rect,
+        a: &Analysis,
+        v: &Variant,
+    ) {
+        ui.painter().add(theme::shadow_shape(
+            rect,
+            14.0,
+            [0, 14],
+            26,
+            0,
+            theme::rgba(0, 0, 0, 178),
+        ));
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(14), CARD_2);
+        let has_tex = self.thumb_tex.is_some() && self.thumb_key == a.thumbnail_url;
+        if has_tex {
+            let tex = self.thumb_tex.as_ref().unwrap();
+            let src = tex.size_vec2();
+            if src.x > 0.0 && src.y > 0.0 {
+                let aspect = src.x / src.y;
+                if aspect >= 16.0 / 9.0 - 0.08 {
+                    // 16:9 及横幅：cover 居中裁切铺满
+                    let scale = (rect.width() / src.x).max(rect.height() / src.y);
+                    let crop = egui::vec2(
+                        rect.width() / scale / src.x,
+                        rect.height() / scale / src.y,
+                    );
+                    let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), crop);
+                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
+                        .uv(uv)
+                        .corner_radius(CornerRadius::same(14))
+                        .paint_at(ui, rect);
+                } else {
+                    // 竖版：等比 contain 居中，不裁切不变形
+                    let fit = (rect.width() / src.x).min(rect.height() / src.y);
+                    let img_size = egui::vec2(src.x * fit, src.y * fit);
+                    let img_rect = egui::Rect::from_center_size(rect.center(), img_size);
+                    egui::Image::new(egui::load::SizedTexture::new(tex.id(), img_size))
+                        .corner_radius(CornerRadius::same(10))
+                        .paint_at(ui, img_rect);
+                }
+            }
+        } else {
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                if a.thumbnail_url.is_some() {
+                    "封面加载中…"
+                } else {
+                    "暂无封面"
+                },
+                egui::FontId::proportional(FS_BODY),
+                MUTED,
+            );
+        }
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, theme::rgba(255, 255, 255, 28)),
+            egui::StrokeKind::Inside,
+        );
+        // 角标：左上清晰度，右下时长
+        if let Some(tag) = v.res_tag() {
+            draw_cover_badge(ui.painter(), rect.left_top() + egui::vec2(8.0, 8.0), &tag, true);
+        }
+        if let Some(d) = a.duration {
+            let text = human_duration(d);
+            let size = cover_badge_size(ui.painter(), &text);
+            let pos = egui::pos2(
+                rect.right() - 8.0 - size.x,
+                rect.bottom() - 8.0 - size.y,
+            );
+            draw_cover_badge(ui.painter(), pos, &text, false);
+        }
     }
 
     // ====================== 解析入口 ======================
@@ -879,6 +1247,8 @@ impl AnyVideoApp {
         t.title = analysis.title.clone();
         t.uploader = analysis.uploader.clone();
         t.site = analysis.site.clone();
+        t.thumb_url = analysis.thumbnail_url.clone();
+        t.spec_chip = task_spec_chip(&v);
         t.variant_label = v.label.clone();
         t.format_selector = v.format_selector.clone();
         t.height = v.height;
@@ -891,6 +1261,9 @@ impl AnyVideoApp {
         t.created_at = now_ts();
         t.streams = streams;
         store.add_front(t);
+        // 新任务入列时自动展开底部任务面板一次，方便立即看到下载进度
+        drop(store);
+        self.task_panel_open = true;
         true
     }
 
@@ -1140,18 +1513,38 @@ impl AnyVideoApp {
     // ====================== 顶栏 ======================
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        ui.add_space(14.0);
         ui.horizontal(|ui| {
+            // 左：Logo + 品牌名
+            if let Some(tex) = &self.logo_tex {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(46.0, 46.0), egui::Sense::hover());
+                ui.painter().add(theme::shadow_shape(
+                    rect,
+                    12.0,
+                    [0, 8],
+                    18,
+                    0,
+                    theme::rgba(48, 145, 255, 115),
+                ));
+                egui::Image::new(egui::load::SizedTexture::new(
+                    tex.id(),
+                    egui::vec2(46.0, 46.0),
+                ))
+                .corner_radius(CornerRadius::same(12))
+                .paint_at(ui, rect);
+            }
+            ui.add_space(13.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(
                     RichText::new("AnyVideo")
                         .font(bold(FS_BRAND))
-                        .color(Color32::WHITE),
+                        .color(Color32::from_rgb(0xF4, 0xF8, 0xFF)),
                 );
                 ui.label(
                     RichText::new("任意视频链接 · 一键下载最高画质")
-                        .size(FS_CAPTION)
-                        .color(MUTED),
+                        .size(FS_BRAND_SUB)
+                        .color(theme::BRAND_SUB),
                 );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1159,54 +1552,128 @@ impl AnyVideoApp {
                     Page::Download => 0,
                     Page::Settings => 1,
                 };
-                if let Some(idx) = theme::segmented(ui, &["下载", "设置"], cur, 76.0, 34.0) {
+                if let Some(idx) = theme::segmented(ui, &["下载", "设置"], cur, 0.0, 36.0) {
                     let next = if idx == 0 {
                         Page::Download
                     } else {
                         Page::Settings
                     };
                     if next != self.page {
-                        if next == Page::Settings {
-                            self.settings_open = [false; 8];
-                        }
                         self.page = next;
                     }
                 }
-                ui.add_space(SP_2);
-                // 引擎 pill 只在初始化中 / 异常时出现；就绪后版本号在「设置 → 下载引擎」查看
+                ui.add_space(10.0);
+                // 引擎 pill：仅初始化中 / 异常时出现
                 let tools = self.tools.lock().unwrap().clone();
                 if !tools.ready {
-                    ui.spinner();
                     let text = if tools.status.is_empty() {
                         "引擎初始化中…".to_string()
                     } else {
                         truncate(&tools.status, 30)
                     };
-                    let resp = theme::pill(ui, &text, WARN, WARN_SOFT);
+                    let spans = [theme::PillSpan {
+                        text,
+                        size: FS_SMALL,
+                        bold: false,
+                        color: theme::WARN_TEXT,
+                    }];
+                    let resp = theme::rich_pill(
+                        ui,
+                        WARN_SOFT,
+                        theme::WARN_BORDER,
+                        Some(WARN),
+                        None,
+                        &spans,
+                        false,
+                    );
                     if !tools.status.is_empty() {
-                        resp.on_hover_text(
-                            RichText::new(&tools.status).size(FS_CAPTION).color(TEXT),
-                        );
+                        resp.on_hover_text(RichText::new(&tools.status).size(FS_CAPTION).color(TEXT));
                     }
+                    ui.add_space(10.0);
                 }
-                let (s_text, s_fg, s_bg, s_tip) = self.session_pill();
-                let resp = theme::pill(ui, &s_text, s_fg, s_bg);
+                // 会员 pill
+                let (s_text, _s_fg, _s_bg, s_tip) = self.session_pill();
+                let logged = matches!(self.session.bilibili.login, LoginState::LoggedIn { .. });
+                let unknown = matches!(self.session.bilibili.login, LoginState::Unknown(_));
+                let (m_bg, m_border, m_dot, m_fg, m_icon) = if logged {
+                    (
+                        theme::SUCCESS_SOFT,
+                        theme::SUCCESS_BORDER,
+                        theme::SUCCESS,
+                        theme::SUCCESS_TEXT,
+                        Some((Icon::Crown, 13.0, theme::VIP_GOLD)),
+                    )
+                } else if unknown {
+                    (WARN_SOFT, theme::WARN_BORDER, WARN, theme::WARN_TEXT, None)
+                } else {
+                    (
+                        theme::rgba(255, 255, 255, 10),
+                        theme::rgba(255, 255, 255, 22),
+                        MUTED,
+                        MUTED,
+                        None,
+                    )
+                };
+                let spans = [theme::PillSpan {
+                    text: s_text,
+                    size: FS_SMALL,
+                    bold: false,
+                    color: m_fg,
+                }];
+                let resp =
+                    theme::rich_pill(ui, m_bg, m_border, Some(m_dot), m_icon, &spans, false);
                 if let Some(tip) = s_tip {
                     resp.on_hover_text(RichText::new(tip).size(FS_CAPTION).color(TEXT));
                 }
+                ui.add_space(10.0);
+                // 正在下载 pill（可点击切换底部任务面板）
                 let running = self.store.lock().unwrap().running_count();
-                let (dl_fg, dl_bg) = if running > 0 {
-                    (ACCENT, ACCENT_SOFT)
+                let limit = self.settings.effective_concurrency();
+                let active = running > 0;
+                let (d_bg, d_border, d_dot, d_text, d_num) = if active {
+                    (
+                        theme::rgba(84, 146, 255, 26),
+                        theme::rgba(102, 164, 255, 69),
+                        Color32::from_rgb(0x6F, 0xB4, 0xFF),
+                        Color32::from_rgb(0xA8, 0xC8, 0xFF),
+                        Color32::from_rgb(0xF0, 0xF5, 0xFF),
+                    )
                 } else {
-                    (MUTED, CARD_2)
+                    (
+                        theme::rgba(255, 255, 255, 10),
+                        theme::rgba(255, 255, 255, 20),
+                        MUTED,
+                        MUTED,
+                        MUTED,
+                    )
                 };
-                let dl_text = format!(
-                    "正在下载({}/{})",
-                    running,
-                    self.settings.effective_concurrency()
+                let spans = [
+                    theme::PillSpan {
+                        text: "正在下载".to_string(),
+                        size: FS_SMALL,
+                        bold: false,
+                        color: d_text,
+                    },
+                    theme::PillSpan {
+                        text: format!("{running} / {limit}"),
+                        size: FS_SMALL,
+                        bold: true,
+                        color: d_num,
+                    },
+                ];
+                let pill = theme::rich_pill(
+                    ui, d_bg, d_border, Some(d_dot), None, &spans, true,
                 );
-                theme::pill(ui, &dl_text, dl_fg, dl_bg).on_hover_text(
-                    RichText::new("进行中的下载任务数 / 并发下载上限（可在设置中调整）")
+                if pill.clicked() {
+                    if self.page == Page::Download {
+                        self.task_panel_open = !self.task_panel_open;
+                    } else {
+                        self.page = Page::Download;
+                        self.task_panel_open = true;
+                    }
+                }
+                pill.on_hover_text(
+                    RichText::new("点击展开或收起底部下载任务面板 · 进行中的下载任务数 / 并发下载上限（可在设置中调整）")
                         .size(FS_CAPTION)
                         .color(TEXT),
                 );
@@ -1222,83 +1689,221 @@ impl AnyVideoApp {
         let mut do_clipboard = false;
 
         // ---- 1. 链接卡 ----
-        theme::card(ui, |ui| {
-            ui.label(RichText::new("视频链接").size(FS_CAPTION).color(MUTED));
-            ui.add_space(SP_1);
-            egui::Frame::new()
-                .fill(INPUT_BG)
-                .stroke(Stroke::new(1.0_f32, BORDER))
-                .corner_radius(CornerRadius::same(R_CONTROL))
-                .inner_margin(Margin::same(8))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.url_input)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .frame(false)
-                            .hint_text(
-                                RichText::new(
-                                    "粘贴视频页面链接或直接媒体链接，支持一次粘贴多行批量解析（如 https://www.bilibili.com/video/BV...）",
-                                )
-                                .color(PLACEHOLDER),
-                            )
-                            .font(egui::FontId::proportional(FS_BODY)),
-                    );
-                });
-            if let Some(pills) = self.url_quick_status() {
-                ui.add_space(SP_2);
-                let steps_extra = self.url_steps_extra();
-                ui.horizontal_wrapped(|ui| {
-                    for (text, fg, bg) in pills {
-                        theme::pill(ui, &text, fg, bg);
-                    }
-                    if let Some(extra) = &steps_extra {
-                        info_icon(ui, "url_status", extra.as_deref());
-                    }
-                });
-            }
-            if let Some(summary) = self.auto_probe_summary_line() {
-                ui.add_space(SP_1);
-                ui.add(
-                    egui::Label::new(RichText::new(summary).size(FS_CAPTION).color(FAINT)).wrap(),
+        let mut parse_clicked = false;
+        let mut clipboard_clicked = false;
+        let mut clear_clicked = false;
+        theme::glass_card_with(
+            ui,
+            Margin {
+                left: 20,
+                right: 20,
+                top: 17,
+                bottom: 17,
+            },
+            R_CARD as f32,
+            |ui| {
+                ui.set_min_width(ui.available_width());
+                // 标签 + 右侧提示（定高 17 的手绘行，避免嵌套布局撑高行距）
+                let (label_row_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 17.0),
+                    egui::Sense::hover(),
                 );
-            }
-            ui.add_space(SP_2);
-            ui.horizontal(|ui| {
-                if theme::secondary_button(ui, "读取剪贴板", true).clicked() {
-                    do_clipboard = true;
+                {
+                    let p = ui.painter();
+                    let label_fg = Color32::from_rgb(0xAF, 0xBD, 0xD8);
+                    let hint_fg = Color32::from_rgb(0x6B, 0x79, 0x96);
+                    let bar_rect = egui::Rect::from_min_size(
+                        egui::pos2(label_row_rect.left(), label_row_rect.center().y - 6.0),
+                        egui::vec2(3.0, 12.0),
+                    );
+                    p.add(theme::gradient_round_rect(
+                        bar_rect,
+                        1.5,
+                        theme::GradientAxis::Vertical,
+                        &theme::GRAD_ACCENT_BAR,
+                    ));
+                    let lg = p.layout_no_wrap(
+                        "视频链接".to_owned(),
+                        semibold(FS_BODY),
+                        label_fg,
+                    );
+                    p.galley(
+                        egui::pos2(
+                            bar_rect.right() + 8.0,
+                            label_row_rect.center().y - lg.size().y / 2.0,
+                        ),
+                        lg,
+                        label_fg,
+                    );
+                    let hg = p.layout_no_wrap(
+                        "支持 1000+ 站点 · 多行批量解析 · Ctrl + Enter 快速解析".to_owned(),
+                        egui::FontId::proportional(FS_CAPTION),
+                        hint_fg,
+                    );
+                    p.galley(
+                        egui::pos2(
+                            label_row_rect.right() - hg.size().x,
+                            label_row_rect.center().y - hg.size().y / 2.0,
+                        ),
+                        hg,
+                        hint_fg,
+                    );
                 }
-                if theme::secondary_button(ui, "清空", !self.url_input.is_empty()).clicked() {
-                    self.url_input.clear();
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.batch_analyzing {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(format!(
-                                "正在批量解析 {}/{}…",
-                                self.batch_done, self.batch_total
-                            ))
-                            .size(FS_BODY)
-                            .color(MUTED),
-                        );
-                    } else if self.analyzing {
-                        ui.spinner();
-                        ui.label(RichText::new("正在解析视频信息…").size(FS_BODY).color(MUTED));
-                    } else if theme::primary_button(ui, "解析链接", true).clicked() {
-                        do_parse = true;
-                    }
-                });
-            });
-            ui.add_space(SP_1);
-            ui.label(
-                RichText::new("数千站点与直链（哔哩哔哩、YouTube、抖音等）· 多行批量解析 · Ctrl + Enter 快速解析")
-                    .size(FS_CAPTION)
-                    .color(FAINT),
-            );
-        });
+                ui.add_space(11.0);
 
+                // 输入条：聚焦时描边变亮并出现 4px 光圈
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                let mut url_focused = false;
+                let shell = egui::Frame::new()
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 8,
+                        top: 9,
+                        bottom: 9,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (ic_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                            icons::paint(ui.painter(), ic_rect, Icon::Link, ACCENT);
+                            let url_rows = self.url_input.lines().count().max(1).clamp(1, 3);
+                            let te_resp = ui.add(
+                                egui::TextEdit::multiline(&mut self.url_input)
+                                    .desired_rows(url_rows)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .hint_text(
+                                        RichText::new(
+                                            "粘贴视频页面链接或直接媒体链接，支持一次粘贴多行批量解析（如 https://www.bilibili.com/video/BV...）",
+                                        )
+                                        .size(FS_SMALL)
+                                        .color(PLACEHOLDER),
+                                    )
+                                    .font(egui::FontId::proportional(FS_URL))
+                                    .text_color(Color32::from_rgb(0xF0, 0xF4, 0xFD)),
+                            );
+                            url_focused = te_resp.has_focus();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if self.batch_analyzing {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "正在批量解析 {}/{}…",
+                                            self.batch_done, self.batch_total
+                                        ))
+                                        .size(FS_BODY)
+                                        .color(MUTED),
+                                    );
+                                    ui.spinner();
+                                } else if self.analyzing {
+                                    ui.label(
+                                        RichText::new("正在解析视频信息…").size(FS_BODY).color(MUTED),
+                                    );
+                                    ui.spinner();
+                                } else if theme::primary_button_icon(
+                                    ui,
+                                    "解析链接",
+                                    Some(Icon::Sparkles),
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    parse_clicked = true;
+                                }
+                                if theme::icon_button_sized(
+                                    ui,
+                                    Icon::Close,
+                                    38.0,
+                                    40.0,
+                                    R_SMALL,
+                                    15.0,
+                                    !self.url_input.is_empty(),
+                                )
+                                .clicked()
+                                {
+                                    clear_clicked = true;
+                                }
+                                if theme::ghost_button(ui, "读取剪贴板", Some(Icon::Clipboard), true)
+                                    .clicked()
+                                {
+                                    clipboard_clicked = true;
+                                }
+                            });
+                        });
+                    });
+                let rect = shell.response.rect;
+                let mut shapes: Vec<egui::Shape> = Vec::with_capacity(4);
+                if url_focused {
+                    shapes.push(egui::Shape::rect_filled(
+                        rect.expand(4.0),
+                        CornerRadius::same(18),
+                        theme::INPUT_RING,
+                    ));
+                }
+                shapes.push(theme::gradient_round_rect(
+                    rect,
+                    14.0,
+                    theme::GradientAxis::Vertical,
+                    &[(0.0, theme::INPUT_TOP), (1.0, theme::INPUT_BOTTOM)],
+                ));
+                let border = if url_focused {
+                    theme::INPUT_BORDER
+                } else {
+                    theme::INPUT_IDLE_BORDER
+                };
+                shapes.push(egui::Shape::rect_stroke(
+                    rect,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0_f32, border),
+                    egui::StrokeKind::Inside,
+                ));
+                ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
+
+                // 状态胶囊行
+                if let Some(chips) = self.url_quick_status() {
+                    ui.add_space(12.0);
+                    let steps_extra = self.url_steps_extra().flatten();
+                    ui.horizontal(|ui| {
+                        for c in &chips {
+                            theme::chip(ui, Some(c.icon), c.key, &c.value, &c.style);
+                        }
+                        // 与示意图一致：只要有链接状态胶囊，就显示登录态获取步骤的 ⓘ 入口
+                        info_icon(ui, "url_status", steps_extra.as_deref());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.available_width() > 220.0 {
+                                ui.label(
+                                    RichText::new("粘贴即识别 · 登录态字段自动匹配")
+                                        .size(FS_CAPTION)
+                                        .color(Color32::from_rgb(0x64, 0x72, 0x8E)),
+                                );
+                            }
+                        });
+                    });
+                }
+                if let Some(summary) = self.auto_probe_summary_line() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(summary).size(FS_CAPTION).color(FAINT),
+                        )
+                        .wrap(),
+                    );
+                }
+            },
+        );
+
+        if clear_clicked {
+            self.url_input.clear();
+        }
         if ctrl_enter {
+            do_parse = true;
+        }
+        if clipboard_clicked {
+            do_clipboard = true;
+        }
+        if parse_clicked {
             do_parse = true;
         }
         if do_clipboard {
@@ -1314,14 +1919,13 @@ impl AnyVideoApp {
             } else {
                 let mut selected = self.preview_selected.min(a.variants.len() - 1);
                 self.preview_selected = selected;
-                ui.add_space(SP_4);
+                ui.add_space(15.5);
                 let mut clicked_download = false;
                 let mut clicked_copy = false;
                 let mut clicked_open_thunder = false;
                 let mut clicked_export = false;
                 let mut goto_settings = false;
 
-                // 预览卡出现淡入（以视频 URL 作为动画 id，换一条链接重新淡入）
                 let appear = theme::anim_bool(
                     ctx,
                     egui::Id::new(("preview_appear", a.webpage_url.as_str())),
@@ -1330,336 +1934,387 @@ impl AnyVideoApp {
                 );
                 ui.scope(|ui| {
                     ui.multiply_opacity(appear);
-                    theme::card(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(224.0, 126.0), egui::Sense::hover());
-                        let has_tex = self.thumb_tex.is_some() && self.thumb_key == a.thumbnail_url;
-                        if has_tex {
-                            let tex = self.thumb_tex.as_ref().unwrap();
-                            // 1. 固定 224×126 的封面区域：圆角底 + 按原图宽高比等比缩放并居中的封面（如 270×393 竖版不变形）。
-                            // 用 paint_at 直接绘制而不走 ui.put：put 会分配子区域并推进父级横向排版游标，
-                            // 封面等比缩小后游标被拉回封面内部，导致右侧标题/信息文字与封面背景重叠错位。
-                            ui.painter().rect_filled(rect, CornerRadius::same(R_SUBCARD), CARD_2);
-                            let src = tex.size_vec2();
-                            let fit = if src.x > 0.0 && src.y > 0.0 {
-                                (rect.width() / src.x).min(rect.height() / src.y)
-                            } else {
-                                1.0
-                            };
-                            let img_size = egui::vec2(src.x * fit, src.y * fit);
-                            let img_rect = egui::Rect::from_center_size(rect.center(), img_size);
-                            egui::Image::new(egui::load::SizedTexture::new(tex.id(), img_size))
-                                .corner_radius(CornerRadius::same(R_CONTROL))
-                                .paint_at(ui, img_rect);
-                        } else {
-                            ui.painter()
-                                .rect_filled(rect, CornerRadius::same(R_SUBCARD), CARD_2);
-                            ui.painter().text(
-                                rect.center(),
-                                Align2::CENTER_CENTER,
-                                if a.thumbnail_url.is_some() {
-                                    "封面加载中…"
-                                } else {
-                                    "暂无封面"
-                                },
-                                egui::FontId::proportional(FS_BODY),
-                                MUTED,
-                            );
-                        }
-                        ui.add_space(SP_3);
-                        ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&a.title)
-                                        .font(bold(FS_TITLE))
-                                        .color(Color32::WHITE),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(SP_1);
-                            let mut meta: Vec<String> = Vec::new();
-                            meta.push(format!("站点：{}", a.site));
-                            if !a.uploader.is_empty() {
-                                meta.push(format!("作者：{}", a.uploader));
-                            }
-                            if let Some(d) = a.duration {
-                                meta.push(format!("时长：{}", human_duration(d)));
-                            }
-                            if let (Some(w), Some(h)) = (a.width, a.height) {
-                                meta.push(format!("分辨率：{w}×{h}"));
-                            }
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(meta.join("  ·  ")).size(FS_BODY).color(MUTED),
-                                )
-                                .wrap(),
-                            );
-                            let mut stats: Vec<String> = Vec::new();
-                            if let Some(v) = a.view_count {
-                                stats.push(format!("播放 {}", human_count(v)));
-                            }
-                            if let Some(d) = &a.upload_date {
-                                stats.push(format!("发布 {d}"));
-                            }
-                            if !a.video_id.is_empty() {
-                                stats.push(format!("ID {}", a.video_id));
-                            }
-                            if !stats.is_empty() {
-                                ui.add_space(SP_1);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(stats.join("  ·  ")).size(FS_CAPTION).color(FAINT),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        });
-                    });
-
-                    // ---- 提示条：常驻一句结论，细则收进「详情」 ----
-                    if let Some(notice) = &a.notice {
-                        ui.add_space(SP_3);
-                        egui::Frame::new()
-                            .fill(WARN_SOFT)
-                            .corner_radius(CornerRadius::same(R_CONTROL))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(notice).size(FS_CAPTION).color(WARN),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if theme::small_button(ui, "去设置", true).clicked() {
-                                        goto_settings = true;
-                                    }
-                                });
-                            });
-                    }
-
-                    if a.is_bilibili && !self.settings.has_login_state() {
-                        ui.add_space(SP_2);
-                        egui::Frame::new()
-                            .fill(WARN_SOFT)
-                            .corner_radius(CornerRadius::same(R_CONTROL))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("未配置登录态：B 站匿名最高 1080P；4K / HDR / 杜比视界等需登录（部分需大会员）。")
-                                                .size(FS_CAPTION)
-                                                .color(WARN),
-                                        )
-                                        .wrap(),
-                                    );
-                                    if theme::small_button(ui, "去设置", true).clicked() {
-                                        goto_settings = true;
-                                    }
-                                });
-                                theme::disclosure(ui, "preview_anon_limit", "详情", |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new("B 站匿名一般最高到 1080P，番剧 / 大会员内容只能获取试看片段；1080P 高码率 / 4K / HDR / 杜比视界等档位需导入登录态（部分还需大会员）。")
-                                                .size(FS_CAPTION)
-                                                .color(MUTED),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                            });
-                    }
-
-                    ui.add_space(SP_3);
-                    ui.separator();
-                    ui.add_space(SP_2);
-
-                    // ---- 默认层级：清晰度下拉 + 已选档位一行摘要 ----
-                    let mut res_sel = selected;
-                    let dims = variants::param_dimensions(&a.variants, res_sel);
-                    ui.horizontal_wrapped(|ui| {
-                        if let Some(res_dim) = dims.iter().find(|d| d.id == "res") {
-                            if param_combo_one(ui, res_dim, &a.variants, &mut res_sel, "preview") {
-                                selected = res_sel;
-                                self.preview_selected = res_sel;
-                            }
-                        }
-                        if selected == 0 {
-                            theme::pill(ui, "默认最高画质", ACCENT, ACCENT_SOFT);
-                        }
-                    });
-                    let v = &a.variants[selected];
-                    ui.add_space(SP_1);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("已选档位：{}", v.label))
-                                .size(FS_BODY)
-                                .color(TEXT),
-                        )
-                        .wrap(),
-                    );
-
-                    // ---- 高级参数与解析详情：默认收起；批量条目同规则 ----
-                    let adv_sel = selected;
-                    if let Some((changed, sel)) = theme::disclosure(
+                    theme::glass_card_with(
                         ui,
-                        ("preview_advanced", a.webpage_url.as_str()),
-                        "高级参数与解析详情",
-                        |ui| {
-                            let mut sel = adv_sel;
-                            let changed = advanced_params_body(ui, &a, &mut sel, "preview_adv");
-                            (changed, sel)
+                        Margin {
+                            left: 22,
+                            right: 22,
+                            top: 20,
+                            bottom: 16,
                         },
-                    ) {
-                        if changed {
-                            selected = sel;
-                            self.preview_selected = sel;
-                        }
-                    }
+                        R_CARD as f32,
+                        |ui| {
+                            ui.set_min_width(ui.available_width());
 
-                    if !v.progressive {
-                        ui.add_space(SP_2);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("音视频分离流：一键下载会自动合并为完整成片；迅雷只能收到视频流 + 音频流两条链接，平台校验请求头时可能返回 403。")
-                                    .size(FS_CAPTION)
-                                    .color(WARN),
-                            )
-                            .wrap(),
-                        );
-                    } else if v.requires_headers {
-                        ui.add_space(SP_2);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("该档位链接需要平台校验请求头：迅雷下载可能返回 403，建议使用「一键下载」。")
-                                    .size(FS_CAPTION)
-                                    .color(WARN),
-                            )
-                            .wrap(),
-                        );
-                    }
-
-                    ui.add_space(SP_3);
-                    ui.horizontal(|ui| {
-                        if theme::primary_button(ui, "一键下载", true).clicked() {
-                            clicked_download = true;
-                        }
-                        ui.add_space(SP_1);
-                        if theme::secondary_button(ui, "复制迅雷链接", true).clicked() {
-                            clicked_copy = true;
-                        }
-                        if theme::secondary_button(ui, "用迅雷打开", true).clicked() {
-                            clicked_open_thunder = true;
-                        }
-                        if theme::secondary_button(ui, "导出 .txt", true).clicked() {
-                            clicked_export = true;
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "保存到 {}",
-                                        truncate(&self.settings.download_dir, 34)
-                                    ))
-                                    .size(FS_CAPTION)
-                                    .color(FAINT),
-                                )
-                                .truncate(),
-                            );
-                        });
-                    });
-
-                    if let Some(hint) =
-                        session_mod::token_hint_for(&a.webpage_url, &a.extractor_key)
-                    {
-                        let status_text = if hint.site_label == "哔哩哔哩" {
-                            match &self.session.bilibili.login {
-                                LoginState::Checking => "检测中…".to_string(),
-                                LoginState::LoggedIn { uname } => {
-                                    let who = if uname.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!("（{uname}）")
-                                    };
-                                    let vip = self
-                                        .session
-                                        .bilibili
-                                        .vip_label
-                                        .clone()
-                                        .unwrap_or_else(|| "非大会员".into());
-                                    format!("已登录{who} · {vip}")
-                                }
-                                LoginState::NotLoggedIn => "未登录（匿名）".to_string(),
-                                LoginState::Unknown(reason) => format!("无法检测：{reason}"),
-                            }
-                        } else if !self.settings.cookies_paste.trim().is_empty() {
-                            "已粘贴 Cookie".to_string()
-                        } else if !self.settings.browser.is_empty()
-                            && self.settings.browser != "none"
-                        {
-                            format!("使用浏览器读取（{}）", self.settings.login_mode_text())
-                        } else {
-                            "未配置登录态（匿名）".to_string()
-                        };
-                        ui.add_space(SP_2);
-                        ui.separator();
-                        ui.add_space(SP_1);
-                        theme::disclosure(
-                            ui,
-                            ("preview_login_hint", a.webpage_url.as_str()),
-                            "登录凭据说明",
-                            |ui| {
-                                egui::Frame::new()
-                                    .fill(ACCENT_SOFT)
-                                    .corner_radius(CornerRadius::same(R_CONTROL))
-                                    .inner_margin(Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · 当前：{status_text}",
-                                                    hint.site_label
-                                                ))
-                                                .size(FS_CAPTION)
-                                                .color(ACCENT),
-                                            );
-                                            if theme::small_button(ui, "去设置", true).clicked()
-                                            {
-                                                goto_settings = true;
-                                            }
-                                        });
+                            // ---- 头部：封面 + 信息列 ----
+                            ui.horizontal_top(|ui| {
+                                let (cover_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(272.0, 153.0),
+                                    egui::Sense::hover(),
+                                );
+                                self.paint_preview_cover(ui, cover_rect, &a, &a.variants[selected]);
+                                ui.add_space(20.0);
+                                let avail_w = ui.available_width().max(200.0);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(avail_w, 153.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_width(avail_w);
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "需要粘贴的字段：{}",
-                                                    hint.fields.join("、")
-                                                ))
-                                                .size(FS_CAPTION)
-                                                .color(TEXT),
+                                                RichText::new(&a.title)
+                                                    .font(bold(FS_TITLE))
+                                                    .color(TEXT),
                                             )
                                             .wrap(),
                                         );
+                                        ui.add_space(9.0);
+                                        // 作者行：首字头像 + 作者名 + 站点
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            if !a.uploader.is_empty() {
+                                                let (av, _) = ui.allocate_exact_size(
+                                                    egui::vec2(22.0, 22.0),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().add(theme::gradient_round_rect(
+                                                    av,
+                                                    11.0,
+                                                    theme::GradientAxis::Diagonal,
+                                                    &theme::GRAD_AVATAR,
+                                                ));
+                                                ui.painter().circle_stroke(
+                                                    av.center(),
+                                                    11.0,
+                                                    Stroke::new(1.0_f32, theme::rgba(255, 255, 255, 56)),
+                                                );
+                                                let ch = a
+                                                    .uploader
+                                                    .chars()
+                                                    .next()
+                                                    .map(|c| c.to_string())
+                                                    .unwrap_or_default();
+                                                ui.painter().text(
+                                                    av.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    ch,
+                                                    bold(11.0),
+                                                    Color32::WHITE,
+                                                );
+                                                ui.label(
+                                                    RichText::new(&a.uploader)
+                                                        .font(semibold(FS_BODY))
+                                                        .color(Color32::from_rgb(0xD6, 0xDF, 0xF1)),
+                                                );
+                                                ui.label(
+                                                    RichText::new("·")
+                                                        .size(FS_BODY)
+                                                        .color(Color32::from_rgb(0x48, 0x55, 0x72)),
+                                                );
+                                            }
+                                            if !a.site.is_empty() {
+                                                ui.label(
+                                                    RichText::new(&a.site)
+                                                        .size(FS_BODY)
+                                                        .color(Color32::from_rgb(0x9E, 0xAB, 0xC6)),
+                                                );
+                                            }
+                                        });
+                                        // 元信息行：沉底对齐封面底边
+                                        let meta_h = 22.0_f32;
+                                        let gap =
+                                            (ui.max_rect().bottom() - meta_h - ui.cursor().top())
+                                                .max(0.0);
+                                        ui.add_space(gap);
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(17.0, 6.0);
+                                            if let Some(d) = a.duration {
+                                                meta_item(ui, Icon::Clock, &human_duration(d), None);
+                                            }
+                                            if let (Some(w), Some(h)) = (a.width, a.height) {
+                                                meta_item(ui, Icon::Monitor, &format!("{w}×{h}"), None);
+                                            }
+                                            if let Some(vc) = a.view_count {
+                                                meta_item(ui, Icon::Play, &human_count(vc), Some("播放"));
+                                            }
+                                            if let Some(d) = &a.upload_date {
+                                                meta_item(ui, Icon::Calendar, d, None);
+                                            }
+                                            if !a.video_id.is_empty() {
+                                                meta_item(ui, Icon::Hash, &a.video_id, None);
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+
+                            ui.add_space(16.0);
+                            theme::hairline(ui, ui.available_width());
+                            ui.add_space(13.0);
+
+                            // ---- 清晰度行 ----
+                            let dims = variants::param_dimensions(&a.variants, selected);
+                            let res_dim = dims.iter().find(|d| d.id == "res");
+                            let v_sel = &a.variants[selected];
+                            let main_text = res_dim
+                                .map(|d| d.selected.clone())
+                                .or_else(|| v_sel.res_tag())
+                                .unwrap_or_else(|| "清晰度".to_string());
+                            let res_options: Vec<String> = res_dim
+                                .map(|d| d.options.clone())
+                                .unwrap_or_else(|| vec![main_text.clone()]);
+                            let res_idx = res_dim
+                                .and_then(|d| d.options.iter().position(|o| o == &d.selected))
+                                .unwrap_or(0);
+                            let mut sub_parts: Vec<theme::SelectPart> = Vec::new();
+                            if !v_sel.codec_label.trim().is_empty() {
+                                sub_parts.push(theme::SelectPart::Text(v_sel.codec_label.clone()));
+                            }
+                            if let Some(kbps) = v_sel.video_kbps {
+                                sub_parts
+                                    .push(theme::SelectPart::Strong(format!("{:.0} kbps", kbps)));
+                            }
+                            if let Some(est) = v_sel.est_bytes {
+                                sub_parts.push(theme::SelectPart::Strong(format!(
+                                    "约 {}",
+                                    human_bytes(est as f64)
+                                )));
+                            }
+                            let mut picked_res: Option<String> = None;
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                ui.label(RichText::new("清晰度").size(FS_SMALL).color(MUTED));
+                                if let Some(idx) = theme::rich_select(
+                                    ui,
+                                    ("preview_res", a.webpage_url.as_str()),
+                                    &main_text,
+                                    &sub_parts,
+                                    &res_options,
+                                    res_idx,
+                                ) {
+                                    picked_res = Some(res_options[idx].clone());
+                                }
+                                if selected == 0 {
+                                    theme::best_badge(ui, "默认最高画质");
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let note = if selected == 0 {
+                                        format!("共 {} 个可选档位 · 已选最高", a.variants.len())
+                                    } else {
+                                        format!("共 {} 个可选档位", a.variants.len())
+                                    };
+                                    ui.label(RichText::new(note).size(FS_CAPTION).color(FAINT));
+                                });
+                            });
+                            if let Some(opt) = picked_res {
+                                if let Some(idx) =
+                                    variants::pick_variant_with(&a.variants, selected, "res", &opt)
+                                {
+                                    selected = idx;
+                                    self.preview_selected = idx;
+                                }
+                            }
+
+                            // ---- 高级参数与解析详情（默认收起） ----
+                            ui.add_space(12.0);
+                            let adv_sel = selected;
+                            if let Some((changed, sel)) = theme::disclosure(
+                                ui,
+                                ("preview_advanced", a.webpage_url.as_str()),
+                                "高级参数与解析详情",
+                                |ui| {
+                                    let mut sel = adv_sel;
+                                    let changed =
+                                        advanced_params_body(ui, &a, &mut sel, "preview_adv");
+                                    (changed, sel)
+                                },
+                            ) {
+                                if changed {
+                                    selected = sel;
+                                    self.preview_selected = sel;
+                                }
+                            }
+
+                            let v = &a.variants[selected];
+
+                            // ---- 提示条 ----
+                            if let Some(notice) = &a.notice {
+                                ui.add_space(12.0);
+                                notice_box(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.add(egui::Label::new(notice_job(notice)).wrap());
+                                        if theme::accent_text_button(ui, "去设置", true).clicked() {
+                                            goto_settings = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            if a.is_bilibili && !self.settings.has_login_state() {
+                                if a.notice.is_none() {
+                                    ui.add_space(12.0);
+                                } else {
+                                    ui.add_space(8.0);
+                                }
+                                notice_box(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.add(
+                                            egui::Label::new(notice_job(
+                                                "未配置登录态：B 站匿名最高 1080P；4K / HDR / 杜比视界等需登录（部分需大会员）。",
+                                            ))
+                                            .wrap(),
+                                        );
+                                        if theme::accent_text_button(ui, "去设置", true).clicked() {
+                                            goto_settings = true;
+                                        }
+                                    });
+                                    theme::disclosure(ui, "preview_anon_limit", "详情", |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "获取方式：{}说明：{}",
-                                                    hint.how_to, hint.note
-                                                ))
-                                                .size(FS_CAPTION)
-                                                .color(MUTED),
+                                                RichText::new("B 站匿名一般最高到 1080P，番剧 / 大会员内容只能获取试看片段；1080P 高码率 / 4K / HDR / 杜比视界等档位需导入登录态（部分还需大会员）。")
+                                                    .size(FS_CAPTION)
+                                                    .color(MUTED),
                                             )
                                             .wrap(),
                                         );
                                     });
-                            },
-                        );
-                    }
-                    });
+                                });
+                            }
+
+                            if !v.progressive {
+                                ui.add_space(12.0);
+                                warning_banner(
+                                    ui,
+                                    "音视频分离流：一键下载会自动合并为完整成片；迅雷只能收到视频流 + 音频流两条链接，平台校验请求头时可能返回 403。",
+                                );
+                            } else if v.requires_headers {
+                                ui.add_space(12.0);
+                                warning_banner(
+                                    ui,
+                                    "该档位链接需要平台校验请求头：迅雷下载可能返回 403，建议使用「一键下载」。",
+                                );
+                            }
+
+                            // ---- 操作行 ----
+                            ui.add_space(15.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                if theme::download_button(ui, "一键下载", true).clicked() {
+                                    clicked_download = true;
+                                }
+                                if theme::action_button(ui, "复制迅雷链接", Some(Icon::Copy), true)
+                                    .clicked()
+                                {
+                                    clicked_copy = true;
+                                }
+                                if theme::action_button(ui, "用迅雷打开", Some(Icon::Zap), true)
+                                    .clicked()
+                                {
+                                    clicked_open_thunder = true;
+                                }
+                                if theme::action_button(ui, "导出 .txt", Some(Icon::FileText), true)
+                                    .clicked()
+                                {
+                                    clicked_export = true;
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    save_path_pill(ui, &self.settings.download_dir);
+                                });
+                            });
+
+                            // ---- 登录凭据说明（默认收起） ----
+                            if let Some(hint) =
+                                session_mod::token_hint_for(&a.webpage_url, &a.extractor_key)
+                            {
+                                let status_text = if hint.site_label == "哔哩哔哩" {
+                                    match &self.session.bilibili.login {
+                                        LoginState::Checking => "检测中…".to_string(),
+                                        LoginState::LoggedIn { uname } => {
+                                            let who = if uname.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("（{uname}）")
+                                            };
+                                            let vip = self
+                                                .session
+                                                .bilibili
+                                                .vip_label
+                                                .clone()
+                                                .unwrap_or_else(|| "非大会员".into());
+                                            format!("已登录{who} · {vip}")
+                                        }
+                                        LoginState::NotLoggedIn => "未登录（匿名）".to_string(),
+                                        LoginState::Unknown(reason) => format!("无法检测：{reason}"),
+                                    }
+                                } else if !self.settings.cookies_paste.trim().is_empty() {
+                                    "已粘贴 Cookie".to_string()
+                                } else if !self.settings.browser.is_empty()
+                                    && self.settings.browser != "none"
+                                {
+                                    format!("使用浏览器读取（{}）", self.settings.login_mode_text())
+                                } else {
+                                    "未配置登录态（匿名）".to_string()
+                                };
+                                ui.add_space(13.0);
+                                theme::hairline(ui, ui.available_width());
+                                ui.add_space(6.5);
+                                theme::disclosure_icon(
+                                    ui,
+                                    ("preview_login_hint", a.webpage_url.as_str()),
+                                    Icon::Shield,
+                                    "登录凭据说明",
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(ACCENT_SOFT)
+                                            .stroke(Stroke::new(1.0_f32, ACCENT_BORDER))
+                                            .corner_radius(CornerRadius::same(R_CONTROL))
+                                            .inner_margin(Margin::symmetric(12, 9))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(ui.available_width());
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · 当前：{status_text}",
+                                                            hint.site_label
+                                                        ))
+                                                        .size(FS_CAPTION)
+                                                        .color(ACCENT),
+                                                    );
+                                                    if theme::small_button(ui, "去设置", true).clicked()
+                                                    {
+                                                        goto_settings = true;
+                                                    }
+                                                });
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "需要粘贴的字段：{}",
+                                                            hint.fields.join("、")
+                                                        ))
+                                                        .size(FS_CAPTION)
+                                                        .color(TEXT),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "获取方式：{}说明：{}",
+                                                            hint.how_to, hint.note
+                                                        ))
+                                                        .size(FS_CAPTION)
+                                                        .color(MUTED),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                    },
+                                );
+                            }
+                        },
+                    );
                 });
 
                 if clicked_download {
@@ -1679,7 +2334,6 @@ impl AnyVideoApp {
                     self.export_thunder();
                 }
                 if goto_settings {
-                    self.settings_open = [false; 8];
                     self.page = Page::Settings;
                 }
             }
@@ -1874,204 +2528,191 @@ impl AnyVideoApp {
         }
 
         // ---- 4. 下载任务 / 历史 ----
-        ui.add_space(SP_4);
         let tasks_snapshot: Vec<Task> = self.store.lock().unwrap().tasks.clone();
-        let mut actions: Vec<TaskAction> = Vec::new();
+        let limit = self.settings.effective_concurrency();
+        self.ensure_task_thumbs(ctx, &tasks_snapshot);
+        // 与示意图一致：内容不足一屏时任务面板吸底（等价于 margin-top: auto）
+        let card_h = if self.task_panel_h > 1.0 {
+            self.task_panel_h - 18.0
+        } else {
+            57.0
+        };
+        let cur_y = ui.cursor().top();
+        let push = (ctx.screen_rect().bottom() - 16.5 - card_h - cur_y).max(15.5);
+        ui.add_space(push);
+        self.task_panel(ui, ctx, &tasks_snapshot, limit);
+    }
+
+    // ====================== 底部任务面板 ======================
+
+    fn task_panel(&mut self, ui: &mut Ui, ctx: &egui::Context, tasks: &[Task], limit: u32) {
+        // 任务为空时常开“三步开始下载”引导；有任务时按用户折叠状态显示
+        let open = self.task_panel_open || tasks.is_empty();
+        let mut toggle = false;
         let mut clear_terminal = false;
-        let terminal = tasks_snapshot.iter().filter(|t| t.is_terminal()).count();
+        let mut actions: Vec<TaskAction> = Vec::new();
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("下载任务")
-                    .font(bold(FS_HEADING))
-                    .color(Color32::WHITE),
-            );
-            if !tasks_snapshot.is_empty() {
-                theme::pill(
-                    ui,
-                    &format!("共 {} 条", tasks_snapshot.len()),
-                    MUTED,
-                    CARD_2,
-                );
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if terminal > 0 && theme::secondary_button(ui, "清空已完成", true).clicked() {
-                    clear_terminal = true;
-                }
-            });
-        });
-        ui.add_space(SP_1);
+        let active: Vec<&Task> = tasks
+            .iter()
+            .filter(|t| matches!(t.status, TaskStatus::Running | TaskStatus::Merging))
+            .collect();
+        let running = active.len();
+        let done = tasks.iter().filter(|t| t.status == TaskStatus::Done).count();
+        let failed = tasks.iter().filter(|t| t.status == TaskStatus::Failed).count();
+        let speed: f64 = active.iter().filter_map(|t| t.speed_bps).sum();
+        let badge_text = task_counts_badge(running, done, failed);
+        let thumbs = self.task_thumbs.clone();
+        let has_terminal = tasks.iter().any(|t| t.is_terminal());
+        let _ = limit;
+        ui.spacing_mut().item_spacing.y = 0.0;
 
-        if tasks_snapshot.is_empty() {
-            theme::card(ui, |ui| {
+        let card = theme::glass_card_with(
+            ui,
+            Margin {
+                left: 20,
+                right: 20,
+                top: 17,
+                bottom: 18,
+            },
+            R_CARD as f32,
+            |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("三步开始下载").font(bold(FS_HEADING)).color(TEXT));
-                ui.add_space(SP_1);
-                for line in [
-                    "1   在上方粘贴视频链接（或直接点「读取剪贴板」），点击「解析链接」",
-                    "2   确认视频信息并选择画质档位（默认已选中最高画质）",
-                    "3   点「一键下载」保存到本地；需要交给迅雷时点「复制迅雷链接」或「导出 .txt」",
-                ] {
-                    ui.add(egui::Label::new(RichText::new(line).size(FS_BODY).color(MUTED)).wrap());
-                }
-            });
-        }
-
-        for t in tasks_snapshot {
-            theme::subcard(ui, |ui| {
+                let mut left_rect = egui::Rect::NOTHING;
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(if t.title.is_empty() {
-                                t.url.clone()
-                            } else {
-                                t.title.clone()
-                            })
-                            .font(bold(FS_BODY))
-                            .color(TEXT),
-                        )
-                        .wrap(),
+                    let title_resp = ui.label(
+                        RichText::new("下载任务")
+                            .font(bold(FS_HEADING))
+                            .color(Color32::from_rgb(0xED, 0xF2, 0xFB)),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (fg, bg) = status_colors(t.status);
-                        theme::pill(ui, t.status.label(), fg, bg);
-                    });
-                });
-                let mut sub = format!("{}  ·  {}", t.variant_label, t.site);
-                if !t.uploader.is_empty() {
-                    sub.push_str(&format!("  ·  {}", t.uploader));
-                }
-                ui.add(egui::Label::new(RichText::new(sub).size(FS_CAPTION).color(MUTED)).wrap());
-
-                match t.status {
-                    TaskStatus::Running | TaskStatus::Merging => {
-                        ui.add_space(SP_2);
-                        let frac = t.progress.clamp(0.0, 1.0);
-                        // 进度条数值平滑过渡（减少动效时直接跳到目标值）
-                        let frac_anim = theme::anim_value(
-                            ctx,
-                            egui::Id::new(("task_progress", t.id)),
-                            frac,
-                            theme::T_CONTENT,
-                        );
-                        ui.add(
-                            egui::ProgressBar::new(frac_anim)
-                                .desired_height(8.0)
-                                .fill(ACCENT)
-                                .corner_radius(CornerRadius::same(4)),
-                        );
-                        ui.add_space(SP_1);
-                        let mut parts: Vec<String> = Vec::new();
-                        parts.push(format!("{:.1}%", frac * 100.0));
-                        if !t.stage_text.is_empty() {
-                            parts.push(t.stage_text.clone());
-                        }
-                        if let Some(sp) = t.speed_bps {
-                            parts.push(format!("{}/s", human_bytes(sp)));
-                        }
-                        if t.total > 0 {
-                            parts.push(format!(
-                                "{} / {}",
-                                human_bytes(t.downloaded as f64),
-                                human_bytes(t.total as f64)
-                            ));
-                        }
-                        if let Some(eta) = t.eta_secs {
-                            parts.push(format!("剩余 {}", human_duration(eta)));
-                        }
-                        ui.label(RichText::new(parts.join("  ·  ")).size(FS_BODY).color(MUTED));
+                    ui.add_space(2.0);
+                    let mut right_end = title_resp.rect;
+                    if let Some(bt) = &badge_text {
+                        let br = theme::mini_badge(ui, bt, Some(Color32::from_rgb(0x6F, 0xB4, 0xFF)));
+                        right_end = br.rect;
                     }
-                    TaskStatus::Failed => {
-                        if let Some(e) = &t.error {
-                            ui.add_space(SP_1);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!("失败原因：{e}"))
-                                        .size(FS_BODY)
-                                        .color(DANGER),
-                                )
-                                .wrap(),
+                    left_rect = title_resp.rect.union(right_end);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if header_toggle(ui, open).clicked() {
+                            toggle = true;
+                        }
+                        if has_terminal && theme::ghost_text_button(ui, "清空已完成", true).clicked() {
+                            clear_terminal = true;
+                        }
+                        if speed > 0.0 {
+                            ui.add_space(4.0);
+                            // RTL 布局下按“值、标签、图标”的顺序追加，视觉上为 图标 总速度 数值
+                            ui.label(
+                                RichText::new(format!("{}/s", human_bytes(speed)))
+                                    .font(semibold(FS_SMALL))
+                                    .color(Color32::from_rgb(0xCF, 0xE0, 0xFA)),
+                            );
+                            ui.label(
+                                RichText::new("总速度")
+                                    .size(FS_SMALL)
+                                    .color(Color32::from_rgb(0x84, 0x93, 0xB0)),
+                            );
+                            let (ir, _) = ui.allocate_exact_size(
+                                egui::vec2(13.0, 13.0),
+                                egui::Sense::hover(),
+                            );
+                            icons::paint(
+                                ui.painter(),
+                                ir,
+                                Icon::Activity,
+                                Color32::from_rgb(0x45, 0xE0, 0xB4),
                             );
                         }
-                    }
-                    TaskStatus::Done => {
-                        let mut info: Vec<String> = Vec::new();
-                        if let Some(sz) = t.file_size {
-                            info.push(human_bytes(sz as f64));
+                        // 收起时的一行摘要：补上总进度（进行中数量见标题旁计数徽标、速度见上方）
+                        if !open && running > 0 {
+                            let (mut sum_done, mut sum_total) = (0.0_f64, 0.0_f64);
+                            for t in &active {
+                                if t.total > 0 {
+                                    sum_done += t.downloaded as f64;
+                                    sum_total += t.total as f64;
+                                }
+                            }
+                            let pct = if sum_total > 0.0 {
+                                (sum_done / sum_total * 100.0).round() as u32
+                            } else {
+                                let avg = active
+                                    .iter()
+                                    .map(|t| t.progress.clamp(0.0, 1.0))
+                                    .sum::<f32>()
+                                    / active.len() as f32;
+                                (avg * 100.0).round() as u32
+                            };
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("{pct}%"))
+                                    .font(semibold(FS_SMALL))
+                                    .color(Color32::from_rgb(0xCF, 0xE0, 0xFA)),
+                            );
+                            ui.label(
+                                RichText::new("总进度")
+                                    .size(FS_SMALL)
+                                    .color(Color32::from_rgb(0x84, 0x93, 0xB0)),
+                            );
                         }
-                        if let Some(ts) = t.finished_at {
-                            info.push(format!("完成于 {}", format_ts(ts)));
-                        }
-                        if let Some(p) = &t.file_path {
-                            info.push(p.clone());
-                        }
-                        ui.add_space(SP_1);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(info.join("  ·  ")).size(FS_CAPTION).color(MUTED),
-                            )
-                            .truncate(),
-                        );
+                    });
+                });
+                // 标题与徽标整块可点击切换展开 / 收起（避开右侧按钮）
+                if left_rect.width() > 0.0 {
+                    let left_click = ui.interact(
+                        left_rect.expand2(egui::vec2(8.0, 12.0)),
+                        ui.make_persistent_id("task_panel_header_left"),
+                        egui::Sense::click(),
+                    );
+                    if left_click.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    TaskStatus::Canceled => {
-                        ui.add_space(SP_1);
-                        ui.label(
-                            RichText::new("任务已取消，可点击「重试」断点续传")
-                                .size(FS_CAPTION)
-                                .color(MUTED),
-                        );
-                    }
-                    TaskStatus::Queued => {
-                        ui.add_space(SP_1);
-                        ui.label(
-                            RichText::new("排队中，等待空闲下载位…")
-                                .size(FS_CAPTION)
-                                .color(MUTED),
-                        );
+                    if left_click.clicked() {
+                        toggle = true;
                     }
                 }
 
-                ui.add_space(SP_2);
-                ui.horizontal(|ui| match t.status {
-                    TaskStatus::Queued | TaskStatus::Running | TaskStatus::Merging => {
-                        if theme::small_button(ui, "取消", true).clicked() {
-                            actions.push(TaskAction::Cancel(t.id));
-                        }
-                    }
-                    TaskStatus::Failed | TaskStatus::Canceled => {
-                        if theme::small_button(ui, "重试", true).clicked() {
-                            actions.push(TaskAction::Retry(t.id));
-                        }
-                        if theme::small_button(ui, "移除", true).clicked() {
-                            actions.push(TaskAction::Remove(t.id));
-                        }
-                    }
-                    TaskStatus::Done => {
-                        let file_exists = t
-                            .file_path
-                            .as_ref()
-                            .map(|p| Path::new(p).is_file())
-                            .unwrap_or(false);
-                        if theme::small_button(ui, "打开文件", file_exists).clicked() {
-                            if let Some(p) = &t.file_path {
-                                actions.push(TaskAction::OpenFile(p.clone()));
+                if open {
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("task_panel_scroll")
+                        .max_height(200.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if tasks.is_empty() {
+                                ui.label(
+                                    RichText::new("三步开始下载")
+                                        .font(bold(FS_HEADING))
+                                        .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                for line in [
+                                    "1   在上方粘贴视频链接（或直接点“读取剪贴板”），点击“解析链接”",
+                                    "2   确认视频信息并选择画质档位（默认已选中最高画质）",
+                                    "3   点“一键下载”保存到本地；需要交给迅雷时点“复制迅雷链接”或“导出 .txt”",
+                                ] {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line).size(FS_BODY).color(MUTED),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
                             }
-                        }
-                        if theme::small_button(ui, "打开文件夹", true).clicked() {
-                            actions.push(TaskAction::OpenFolder(t.out_dir.clone()));
-                        }
-                        if theme::small_button(ui, "移除", true).clicked() {
-                            actions.push(TaskAction::Remove(t.id));
-                        }
-                        if !file_exists {
-                            ui.label(RichText::new("文件已被移动或删除").size(FS_CAPTION).color(WARN));
-                        }
-                    }
-                });
-            });
-            ui.add_space(SP_2);
-        }
+                            for (i, t) in tasks.iter().enumerate() {
+                                if i > 0 {
+                                    ui.add_space(9.0);
+                                }
+                                task_row(ui, t, ctx, &mut actions, &thumbs);
+                            }
+                        });
+                }
+            },
+        );
+        self.task_panel_h = card.response.rect.height() + 18.0;
 
+        if toggle {
+            self.task_panel_open = !self.task_panel_open;
+        }
         if clear_terminal {
             self.store.lock().unwrap().clear_terminal();
         }
@@ -2083,14 +2724,43 @@ impl AnyVideoApp {
     // ====================== 设置页 ======================
 
     fn settings_page(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        ui.spacing_mut().item_spacing.y = 8.0;
         let mut changed = false;
         let mut check_update = false;
         let mut install_update = false;
         let mut recheck = false;
+        let mut reinit = false;
+        let mut update = false;
+        let tab = self.settings_tab;
 
-        // 登录态（置顶，默认折叠）
-        let mut open = self.settings_open[0];
-        setting_section(ui, &mut open, "登录态（解锁更高画质）", |ui| {
+        // 左侧设置分类常驻可见，右侧只显示当前分类内容
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(SETTINGS_NAV_W, ui.available_height()),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_width(SETTINGS_NAV_W);
+                    settings_nav(ui, &mut self.settings_tab);
+                },
+            );
+            ui.add_space(SP_4);
+            ui.vertical(|ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_content_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::card(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(
+                                RichText::new(SETTINGS_TITLES[tab])
+                                    .font(bold(FS_TITLE))
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(SP_3);
+                            match tab {
+                                // 登录态
+                                0 => {
             ui.add(
                 egui::Label::new(
                     RichText::new("B 站等平台对未登录用户只开放部分档位：匿名通常最高 1080P，1080P 高码率 / 4K / HDR / 杜比视界等需要登录态（部分还需大会员）。")
@@ -2263,13 +2933,9 @@ impl AnyVideoApp {
                 )
                 .wrap(),
             );
-        });
-        self.settings_open[0] = open;
-        ui.add_space(SP_3);
-
-        // 下载位置（默认折叠）
-        let mut open = self.settings_open[1];
-        setting_section(ui, &mut open, "下载位置", |ui| {
+                                }
+                                // 下载位置
+                                1 => {
             ui.label(
                 RichText::new("完成的视频默认保存到这个文件夹；文件名格式：标题 [1080P].mp4，重名自动加序号。")
                     .size(FS_BODY)
@@ -2296,13 +2962,9 @@ impl AnyVideoApp {
                     open_folder(&self.settings.download_dir);
                 }
             });
-        });
-        self.settings_open[1] = open;
-        ui.add_space(SP_3);
-
-        // 各站点登录字段（默认折叠）
-        let mut open = self.settings_open[2];
-        setting_section(ui, &mut open, "各站点登录字段说明", |ui| {
+                                }
+                                // 各站点登录字段说明
+                                2 => {
             ui.add(
                 egui::Label::new(
                     RichText::new("“粘贴 Cookie”可以只粘某个站点的字段（如 SESSDATA=值; bili_jct=值），也可以粘贴 Netscape cookies.txt 全文；遇到需要登录或会员的内容时按下面列出的字段粘贴，解析后预览卡也会单独说明当前站点要贴什么。")
@@ -2327,13 +2989,9 @@ impl AnyVideoApp {
                     .wrap(),
                 );
             }
-        });
-        self.settings_open[2] = open;
-        ui.add_space(SP_3);
-
-        // 下载与网络（默认折叠）
-        let mut open = self.settings_open[3];
-        setting_section(ui, &mut open, "下载与网络", |ui| {
+                                }
+                                // 下载与网络
+                                3 => {
             ui.add_space(SP_2);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("并发下载数").size(FS_BODY).color(TEXT));
@@ -2370,17 +3028,11 @@ impl AnyVideoApp {
                 }
                 ui.label(RichText::new("留空为直连").size(FS_CAPTION).color(FAINT));
             });
-        });
-        self.settings_open[3] = open;
-        ui.add_space(SP_3);
-
-        // 下载引擎（默认折叠）
-        let tools = self.tools.lock().unwrap().clone();
-        let busy = !tools.status.is_empty();
-        let mut reinit = false;
-        let mut update = false;
-        let mut open = self.settings_open[4];
-        setting_section(ui, &mut open, "下载引擎（yt-dlp + FFmpeg）", |ui| {
+                                }
+                                // 下载引擎
+                                4 => {
+            let tools = self.tools.lock().unwrap().clone();
+            let busy = !tools.status.is_empty();
             ui.add(
                 egui::Label::new(
                     RichText::new("解析与音视频合并由程序托管的 yt-dlp.exe 与 ffmpeg.exe 完成，无需自行安装；缺失时自动补下载，yt-dlp 可一键更新以适配站点变化。")
@@ -2522,13 +3174,9 @@ impl AnyVideoApp {
                         .color(FAINT),
                 );
             });
-        });
-        self.settings_open[4] = open;
-        ui.add_space(SP_3);
-
-        // 支持的视频网站（默认折叠）
-        let mut open = self.settings_open[5];
-        setting_section(ui, &mut open, "支持的视频网站", |ui| {
+                                }
+                                // 支持的视频网站
+                                5 => {
             ui.add(
                 egui::Label::new(
                     RichText::new("软件不维护固定白名单，解析能力来自托管引擎 yt-dlp；以下为当前随包引擎内置的常见平台。")
@@ -2550,18 +3198,14 @@ impl AnyVideoApp {
                 )
                 .wrap(),
             );
-        });
-        self.settings_open[5] = open;
-        ui.add_space(SP_3);
-
-        // 软件更新（默认折叠）
-        let update_phase = self.update_phase.clone();
-        let update_busy = matches!(
-            update_phase,
-            UpdatePhase::Checking | UpdatePhase::Downloading
-        );
-        let mut open = self.settings_open[6];
-        setting_section(ui, &mut open, "软件更新", |ui| {
+                                }
+                                // 软件更新
+                                6 => {
+            let update_phase = self.update_phase.clone();
+            let update_busy = matches!(
+                update_phase,
+                UpdatePhase::Checking | UpdatePhase::Downloading
+            );
             ui.add(
                 egui::Label::new(
                     RichText::new("本体更新（Application Update）只替换 AnyVideo.exe，不触碰 bin 引擎、使用说明与下载数据；引擎更新请使用上方「下载引擎」。")
@@ -2664,18 +3308,11 @@ impl AnyVideoApp {
                         if theme::primary_button(
                             ui,
                             &format!("下载并安装 v{}", rel.version),
-                            version::IS_RELEASE_BUILD,
+                            true,
                         )
                         .clicked()
                         {
                             install_update = true;
-                        }
-                        if !version::IS_RELEASE_BUILD {
-                            ui.label(
-                                RichText::new("开发构建不提供一键安装，请前往 Release 页面手动下载")
-                                    .size(FS_CAPTION)
-                                    .color(FAINT),
-                            );
                         }
                     });
                 }
@@ -2729,34 +3366,20 @@ impl AnyVideoApp {
                     check_update = true;
                 }
                 let mut auto = self.settings.auto_check_update;
-                let resp = ui.add_enabled(
-                    version::IS_RELEASE_BUILD,
-                    egui::Checkbox::new(
-                        &mut auto,
-                        RichText::new("启动时自动检查更新（每天最多一次）")
-                            .size(FS_BODY)
-                            .color(MUTED),
-                    ),
-                );
+                let resp = ui.add(egui::Checkbox::new(
+                    &mut auto,
+                    RichText::new("启动时自动检查更新（每天最多一次）")
+                        .size(FS_BODY)
+                        .color(MUTED),
+                ));
                 if resp.changed() {
                     self.settings.auto_check_update = auto;
                     changed = true;
                 }
-                if !version::IS_RELEASE_BUILD {
-                    ui.label(
-                        RichText::new("仅正式发布构建启用自动检查与一键安装")
-                            .size(FS_CAPTION)
-                            .color(FAINT),
-                    );
-                }
             });
-        });
-        self.settings_open[6] = open;
-        ui.add_space(SP_3);
-
-        // 关于（默认折叠）
-        let mut open = self.settings_open[7];
-        setting_section(ui, &mut open, "关于", |ui| {
+                                }
+                                // 关于
+                                7 => {
             ui.label(
                 RichText::new(format!(
                     "AnyVideo {}  ·  基于 Rust + egui  ·  托管引擎 yt-dlp / FFmpeg",
@@ -2784,8 +3407,14 @@ impl AnyVideoApp {
                     open_folder(&self.data_dir.to_string_lossy());
                 }
             });
+                                }
+                                _ => {}
+                            }
+                        });
+                        ui.add_space(SP_4);
+                    });
+            });
         });
-        self.settings_open[7] = open;
 
         if changed {
             self.persist_settings();
@@ -2815,17 +3444,29 @@ impl AnyVideoApp {
         if self.toasts.is_empty() {
             return;
         }
+        // Toast 浮在底部任务面板上方，避免遮挡
+        let bottom_inset = if self.task_panel_h > 0.5 {
+            self.task_panel_h + 12.0
+        } else {
+            18.0
+        };
         egui::Area::new(egui::Id::new("anyvideo_toasts"))
             .order(egui::Order::Foreground)
-            .anchor(Align2::RIGHT_BOTTOM, [-20.0, -18.0])
+            .anchor(Align2::RIGHT_BOTTOM, [-20.0, -bottom_inset])
             .interactable(false)
             .show(ctx, |ui| {
                 ui.with_layout(Layout::top_down(Align::RIGHT), |ui| {
                     for t in &self.toasts {
                         let (fg, bg, border) = match t.kind {
-                            NoticeKind::Info => (TEXT, Color32::from_rgb(0x22, 0x28, 0x36), BORDER),
-                            NoticeKind::Success => (SUCCESS, SUCCESS_SOFT, SUCCESS),
-                            NoticeKind::Error => (DANGER, DANGER_SOFT, DANGER),
+                            NoticeKind::Info => (
+                                Color32::from_rgb(0xA8, 0xC8, 0xFF),
+                                Color32::from_rgb(0x1C, 0x23, 0x33),
+                                theme::rgba(146, 170, 222, 41),
+                            ),
+                            NoticeKind::Success => (SUCCESS_TEXT, SUCCESS_SOFT, SUCCESS_BORDER),
+                            NoticeKind::Error => {
+                                (Color32::from_rgb(0xFF, 0x9B, 0x9B), DANGER_SOFT, DANGER)
+                            }
                         };
                         // 进出淡入淡出（ease-out）；系统关闭动画时保持常亮
                         let age = t.created.elapsed().as_secs_f32();
@@ -2844,13 +3485,13 @@ impl AnyVideoApp {
                             egui::Frame::new()
                                 .fill(bg)
                                 .stroke(Stroke::new(1.0_f32, border))
-                                .corner_radius(CornerRadius::same(R_SUBCARD))
-                                .inner_margin(Margin::symmetric(12, 8))
+                                .corner_radius(CornerRadius::same(R_CONTROL))
+                                .inner_margin(Margin::symmetric(12, 9))
                                 .show(ui, |ui| {
                                     ui.set_max_width(460.0);
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(&t.text).size(FS_BODY).color(fg),
+                                            RichText::new(&t.text).size(FS_SMALL).color(fg),
                                         )
                                         .wrap(),
                                     );
@@ -2908,22 +3549,33 @@ impl eframe::App for AnyVideoApp {
         self.toasts
             .retain(|t| t.created.elapsed().as_secs_f32() < theme::TOAST_LIFETIME);
 
+        // 先画窗口极光背景（面板帧保持透明，背景透出到全部区域）
+        if let Some(bg) = &self.bg_tex {
+            theme::paint_window_background(ctx, bg);
+        }
+
+        // 任务面板高度（供 Toast 避让与吸底留白计算）；非下载页清零
+        if self.page != Page::Download {
+            self.task_panel_h = 0.0;
+        }
+
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin {
-                left: 24,
-                right: 24,
-                top: 16,
-                bottom: 12,
+            .frame(egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin {
+                left: 28,
+                right: 28,
+                top: 0,
+                bottom: 0,
             }))
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 self.top_bar(ui);
-                ui.add_space(SP_3);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        match self.page {
-                            Page::Download => {
+                ui.add_space(20.0);
+                match self.page {
+                    Page::Download => {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
                                 // 页面切换淡入（160ms ease-out；减少动效时即时显示）
                                 let t = theme::anim_bool(
                                     ctx,
@@ -2935,22 +3587,22 @@ impl eframe::App for AnyVideoApp {
                                     ui.multiply_opacity(t);
                                     self.download_page(ui, ctx);
                                 });
-                            }
-                            Page::Settings => {
-                                let t = theme::anim_bool(
-                                    ctx,
-                                    egui::Id::new("page_fade_settings"),
-                                    true,
-                                    theme::T_PAGE,
-                                );
-                                ui.scope(|ui| {
-                                    ui.multiply_opacity(t);
-                                    self.settings_page(ui, ctx);
-                                });
-                            }
-                        }
-                        ui.add_space(SP_4);
-                    });
+                                ui.add_space(15.0);
+                            });
+                    }
+                    Page::Settings => {
+                        let t = theme::anim_bool(
+                            ctx,
+                            egui::Id::new("page_fade_settings"),
+                            true,
+                            theme::T_PAGE,
+                        );
+                        ui.scope(|ui| {
+                            ui.multiply_opacity(t);
+                            self.settings_page(ui, ctx);
+                        });
+                    }
+                }
             });
 
         self.show_toasts(ctx);
@@ -2963,6 +3615,8 @@ impl eframe::App for AnyVideoApp {
                 });
             ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 200 }));
         }
+        #[cfg(debug_assertions)]
+        self.snapshot_tick(ctx);
     }
 }
 
@@ -2972,6 +3626,30 @@ impl eframe::App for AnyVideoApp {
 const CHROME_DEBUG_URL: &str = "chrome://inspect/#remote-debugging";
 const EDGE_DEBUG_URL: &str = "edge://inspect/#remote-debugging";
 
+/// 设置页左侧分类导航宽度与分类名称（顺序即右侧展示顺序，默认选中第 0 项“登录态”）
+const SETTINGS_NAV_W: f32 = 200.0;
+const SETTINGS_CATS: [&str; 8] = [
+    "登录态",
+    "下载位置",
+    "各站点登录字段说明",
+    "下载与网络",
+    "下载引擎",
+    "支持的视频网站",
+    "软件更新",
+    "关于",
+];
+/// 设置页右侧内容卡片标题（与左侧分类一一对应）
+const SETTINGS_TITLES: [&str; 8] = [
+    "登录态（解锁更高画质）",
+    "下载位置",
+    "各站点登录字段说明",
+    "下载与网络",
+    "下载引擎（yt-dlp + FFmpeg）",
+    "支持的视频网站",
+    "软件更新",
+    "关于",
+];
+
 /// ⓘ 信息图标：点击后在图标下方弹出“获取 B 站登录态的操作步骤”面板（再次点击图标、点击面板外或按 Esc 关闭）；
 /// 面板内 Chrome / Edge 的配置地址后带复制小图标，点击即可复制。extra 为可选附加行（如当前浏览器探测结果）。
 fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
@@ -2980,19 +3658,16 @@ fn info_icon(ui: &mut Ui, owner: &str, extra: Option<&str>) {
         ui.memory(|m| m.data.get_temp::<String>(owner_key).unwrap_or_default()) == owner
     };
     let was_open = is_open(ui);
-    // 16px 的图标配 22×22 的点击热区，便于鼠标点中
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
-    let col = if was_open || resp.hovered() { ACCENT } else { MUTED };
+    // 15px 线性信息图标配 24×24 的点击热区，便于鼠标点中
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+    let col = if was_open || resp.hovered() {
+        ACCENT
+    } else {
+        Color32::from_rgb(0x7C, 0x8C, 0xAA)
+    };
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.circle_stroke(rect.center(), 7.5, Stroke::new(1.2_f32, col));
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            "i",
-            egui::FontId::proportional(FS_CAPTION),
-            col,
-        );
+        let ir = Rect::from_center_size(rect.center(), egui::vec2(15.0, 15.0));
+        icons::paint(ui.painter(), ir, Icon::Info, col);
     }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -3149,74 +3824,864 @@ fn copy_icon_button(ui: &mut Ui) -> egui::Response {
     resp.on_hover_text(RichText::new("复制").size(FS_CAPTION).color(TEXT))
 }
 
-/// 设置页的可折叠分栏：标题行整行可点击展开 / 收起，默认折叠（open = false）；
-/// 展开 / 收起带高度过渡（由 egui CollapsingState 缓存高度驱动，受 style.animation_time 与减少动效控制）
-fn setting_section(ui: &mut Ui, open: &mut bool, title: &str, add_contents: impl FnOnce(&mut Ui)) {
-    let id = ui.make_persistent_id(("settings_section", title));
-    let resp = theme::card(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        let mut state =
-            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
-        state.set_open(*open);
-        let openness = state.openness(ui.ctx());
-        let row = ui
-            .horizontal(|ui| {
-                // 自绘折叠三角（随展开角度旋转），避免依赖字体里的箭头字形
-                let (tri_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-                let c = tri_rect.center();
-                let rot = egui::emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
-                let pts: Vec<egui::Pos2> = [
-                    egui::vec2(-2.5, -5.0),
-                    egui::vec2(-2.5, 5.0),
-                    egui::vec2(3.5, 0.0),
-                ]
-                .iter()
-                .map(|p| c + rot * *p)
-                .collect();
-                ui.painter()
-                    .add(egui::Shape::convex_polygon(pts, MUTED, Stroke::NONE));
-                ui.label(RichText::new(title).font(bold(FS_HEADING)).color(Color32::WHITE));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if openness > 0.5 { "点击收起" } else { "点击展开" })
-                            .size(FS_CAPTION)
-                            .color(FAINT),
-                    );
-                });
-            })
-            .response;
-        let click = ui.interact(
-            row.rect.expand2(egui::vec2(0.0, 6.0)),
-            id.with("toggle"),
+/// 圆弧采样点（角度制，起点到终点按 steps 段均匀取点），用于自绘图标
+fn arc_points(
+    center: egui::Pos2,
+    rx: f32,
+    ry: f32,
+    start_deg: f32,
+    end_deg: f32,
+    steps: usize,
+) -> Vec<egui::Pos2> {
+    (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            let a = (start_deg + (end_deg - start_deg) * t).to_radians();
+            egui::pos2(center.x + rx * a.cos(), center.y + ry * a.sin())
+        })
+        .collect()
+}
+
+/// 设置页左侧分类导航：条目常驻可见，选中项带蓝色软底与左侧竖条，点击即切换右侧内容
+fn settings_nav(ui: &mut Ui, selected: &mut usize) {
+    for (i, label) in SETTINGS_CATS.iter().enumerate() {
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::hover());
+        let resp = ui.interact(
+            rect,
+            ui.make_persistent_id(("settings_nav", i)),
             egui::Sense::click(),
         );
-        if click.hovered() {
+        let is_sel = i == *selected;
+        let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), theme::T_MICRO);
+        let sel = theme::anim_bool(ui.ctx(), resp.id.with("s"), is_sel, theme::T_PAGE);
+        if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if click.clicked() {
-            *open = !*open;
-            state.set_open(*open);
+        // 选中软底（ACCENT_SOFT）与悬停底色（HOVER）按过渡系数混合
+        let fill = theme::lerp_color(
+            theme::lerp_color(Color32::TRANSPARENT, HOVER, hover * (1.0 - sel)),
+            ACCENT_SOFT,
+            sel,
+        );
+        if fill.a() > 0 {
+            ui.painter().rect_filled(
+                rect.shrink2(egui::vec2(0.0, 2.0)),
+                CornerRadius::same(R_CONTROL),
+                fill,
+            );
         }
-        state.show_body_unindented(ui, |ui| {
-            ui.add_space(SP_2);
-            add_contents(ui);
-        });
+        if sel > 0.01 {
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(rect.left() + 2.0, rect.center().y - 10.0),
+                egui::vec2(3.0, 20.0),
+            );
+            ui.painter().rect_filled(
+                bar,
+                CornerRadius::same(2),
+                theme::lerp_color(Color32::TRANSPARENT, ACCENT, sel),
+            );
+        }
+        let color = theme::lerp_color(
+            theme::lerp_color(MUTED, TEXT, hover * (1.0 - sel)),
+            Color32::WHITE,
+            sel,
+        );
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 16.0, rect.center().y - 8.0),
+            egui::vec2(16.0, 16.0),
+        );
+        settings_nav_icon(ui.painter(), icon_rect, i, color);
+        let font = if is_sel {
+            bold(FS_BODY)
+        } else {
+            egui::FontId::proportional(FS_BODY)
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 42.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            *label,
+            font,
+            color,
+        );
+        if resp.clicked() && !is_sel {
+            *selected = i;
+        }
+    }
+}
+
+/// 设置分类左侧的线性小图标（16×16 画布，用线段与圆弧自绘，避免依赖字体图标）
+fn settings_nav_icon(p: &egui::Painter, r: egui::Rect, idx: usize, color: Color32) {
+    let s = Stroke::new(1.4_f32, color);
+    let c = r.center();
+    match idx {
+        0 => {
+            // 人像：头 + 肩
+            p.circle_stroke(egui::pos2(c.x, r.top() + 5.2), 2.6, s);
+            p.add(egui::Shape::line(
+                arc_points(
+                    egui::pos2(c.x, r.bottom() - 0.5),
+                    5.0,
+                    4.4,
+                    200.0,
+                    340.0,
+                    12,
+                ),
+                s,
+            ));
+        }
+        1 => {
+            // 文件夹
+            p.add(egui::Shape::line(
+                vec![
+                    egui::pos2(r.left() + 1.5, r.top() + 4.2),
+                    egui::pos2(r.left() + 6.0, r.top() + 4.2),
+                    egui::pos2(r.left() + 7.6, r.top() + 6.0),
+                    egui::pos2(r.right() - 1.5, r.top() + 6.0),
+                    egui::pos2(r.right() - 1.5, r.bottom() - 2.6),
+                    egui::pos2(r.left() + 1.5, r.bottom() - 2.6),
+                    egui::pos2(r.left() + 1.5, r.top() + 4.2),
+                ],
+                s,
+            ));
+        }
+        2 => {
+            // 列表：外框 + 三条横线
+            p.rect_stroke(
+                egui::Rect::from_min_max(
+                    egui::pos2(r.left() + 2.0, r.top() + 2.4),
+                    egui::pos2(r.right() - 2.0, r.bottom() - 2.4),
+                ),
+                CornerRadius::same(2),
+                s,
+                egui::StrokeKind::Inside,
+            );
+            for y in [6.2_f32, 8.6, 11.0] {
+                p.line_segment(
+                    [
+                        egui::pos2(r.left() + 5.0, r.top() + y),
+                        egui::pos2(r.right() - 5.0, r.top() + y),
+                    ],
+                    s,
+                );
+            }
+        }
+        3 => {
+            // 下载：向下箭头 + 底座
+            p.line_segment(
+                [
+                    egui::pos2(c.x, r.top() + 2.0),
+                    egui::pos2(c.x, r.top() + 9.4),
+                ],
+                s,
+            );
+            p.add(egui::Shape::line(
+                vec![
+                    egui::pos2(c.x - 3.4, r.top() + 6.4),
+                    egui::pos2(c.x, r.top() + 9.8),
+                    egui::pos2(c.x + 3.4, r.top() + 6.4),
+                ],
+                s,
+            ));
+            p.line_segment(
+                [
+                    egui::pos2(r.left() + 3.0, r.bottom() - 2.4),
+                    egui::pos2(r.right() - 3.0, r.bottom() - 2.4),
+                ],
+                s,
+            );
+        }
+        4 => {
+            // 引擎：圆 + 辐条
+            p.circle_stroke(c, 3.2, s);
+            for k in 0..6 {
+                let a = k as f32 * std::f32::consts::FRAC_PI_3;
+                p.line_segment(
+                    [
+                        egui::pos2(c.x + a.cos() * 4.6, c.y + a.sin() * 4.6),
+                        egui::pos2(c.x + a.cos() * 6.4, c.y + a.sin() * 6.4),
+                    ],
+                    s,
+                );
+            }
+        }
+        5 => {
+            // 网站：地球（外圆 + 经线 + 赤道）
+            p.circle_stroke(c, 6.0, s);
+            p.add(egui::Shape::line(
+                arc_points(c, 2.6, 6.0, 0.0, 360.0, 28),
+                s,
+            ));
+            p.line_segment(
+                [egui::pos2(c.x - 6.0, c.y), egui::pos2(c.x + 6.0, c.y)],
+                s,
+            );
+        }
+        6 => {
+            // 软件更新：开口圆环 + 箭头
+            p.add(egui::Shape::line(
+                arc_points(c, 5.4, 5.4, -60.0, 240.0, 22),
+                s,
+            ));
+            let a = 240.0_f32.to_radians();
+            let tip = egui::pos2(c.x + 5.4 * a.cos(), c.y + 5.4 * a.sin());
+            let tangent = egui::vec2(-a.sin(), a.cos());
+            let normal = egui::vec2(a.cos(), a.sin());
+            let back = tip - tangent * 3.4;
+            p.add(egui::Shape::line(
+                vec![back + normal * 2.2, tip, back - normal * 2.2],
+                s,
+            ));
+        }
+        _ => {
+            // 关于：圆圈 + i
+            p.circle_stroke(c, 6.0, s);
+            p.circle_filled(egui::pos2(c.x, c.y - 3.0), 0.9, color);
+            p.line_segment(
+                [egui::pos2(c.x, c.y - 0.6), egui::pos2(c.x, c.y + 3.4)],
+                s,
+            );
+        }
+    }
+}
+
+/// 任务面板右侧的展开 / 收起控件：文字 + 尖角箭头（展开时朝下，收起时朝上）
+fn header_toggle(ui: &mut Ui, open: bool) -> egui::Response {
+    let text = if open { "收起" } else { "展开" };
+    let probe = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(FS_CAPTION),
+        MUTED,
+    );
+    let w = probe.size().x + 4.0 + 12.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 24.0), egui::Sense::click());
+    let hover = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), theme::T_MICRO);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let color = theme::lerp_color(Color32::from_rgb(0x7F, 0x8E, 0xAA), TEXT, hover);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), egui::FontId::proportional(FS_CAPTION), color);
+    ui.painter().galley(
+        egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    // 收起（展开态）箭头朝下；展开（收起态）箭头朝上
+    let cx = rect.right() - 5.0;
+    let cy = rect.center().y;
+    let pts = if open {
+        vec![
+            egui::pos2(cx - 4.0, cy - 2.0),
+            egui::pos2(cx, cy + 2.0),
+            egui::pos2(cx + 4.0, cy - 2.0),
+        ]
+    } else {
+        vec![
+            egui::pos2(cx - 4.0, cy + 2.0),
+            egui::pos2(cx, cy - 2.0),
+            egui::pos2(cx + 4.0, cy + 2.0),
+        ]
+    };
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(1.6_f32, color)));
+    resp
+}
+
+/// 预览卡内的黄色提示条（琥珀玻璃底 + 警示图标 + 加粗前缀）
+fn warning_banner(ui: &mut Ui, text: &str) {
+    notice_box(ui, |ui| {
+        ui.add(egui::Label::new(notice_job(text)).wrap());
     });
-    // 悬停 / 聚焦时强调卡片描边：平时为弱描边，靠底色明度差分层
-    let rect = resp.response.rect;
-    let hovered = ui.rect_contains_pointer(rect);
-    let hover = theme::anim_bool(ui.ctx(), id.with("hover"), hovered, theme::T_MICRO);
-    if hover > 0.01 {
-        let sc = theme::lerp_color(theme::CARD_BORDER, theme::ACCENT, hover * 0.55);
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(theme::R_CARD),
-            Color32::TRANSPARENT,
-            Stroke::new(1.0_f32, sc),
-            egui::StrokeKind::Inside,
+}
+
+/// 任务行缩略图：64×36 圆角封面（cover 居中裁切），无图时显示渐变占位 + 播放图标
+fn paint_task_thumb(ui: &mut Ui, rect: Rect, tex: Option<&egui::TextureHandle>) {
+    let painter = ui.painter();
+    painter.add(theme::shadow_shape(
+        rect,
+        8.0,
+        [0, 5],
+        12,
+        0,
+        theme::rgba(0, 0, 0, 140),
+    ));
+    painter.rect_filled(rect, CornerRadius::same(8), CARD_2);
+    if let Some(tex) = tex {
+        let src = tex.size_vec2();
+        if src.x > 0.0 && src.y > 0.0 {
+            let scale = (rect.width() / src.x).max(rect.height() / src.y);
+            let crop = egui::vec2(
+                rect.width() / scale / src.x,
+                rect.height() / scale / src.y,
+            );
+            let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), crop);
+            egui::Image::new(egui::load::SizedTexture::new(tex.id(), rect.size()))
+                .uv(uv)
+                .corner_radius(CornerRadius::same(8))
+                .paint_at(ui, rect);
+        }
+    } else {
+        let (ir, _) = (Rect::from_center_size(rect.center(), egui::vec2(14.0, 14.0)), ());
+        icons::paint(ui.painter(), ir, Icon::Play, Color32::from_rgb(0x5C, 0x6C, 0x88));
+    }
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0_f32, theme::rgba(255, 255, 255, 31)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// 任务行规格标签（高 20、圆角 6、10.5 号加粗）
+fn draw_spec_chip(ui: &mut Ui, text: &str) {
+    let fg = Color32::from_rgb(0x9D, 0xB9, 0xE8);
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), semibold(FS_MICRO), fg);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(g.size().x + 14.0, 20.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        theme::rgba(255, 255, 255, 15),
+        Stroke::new(1.0_f32, theme::rgba(255, 255, 255, 19)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        egui::pos2(rect.left() + 7.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+}
+
+/// 已完成徽标（高 20、胶囊、11px 勾号 + 10.5 号薄荷字）
+fn draw_done_chip(ui: &mut Ui, text: &str) {
+    let fg = Color32::from_rgb(0x74, 0xE3, 0xBD);
+    let g = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), semibold(FS_MICRO), fg);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(g.size().x + 11.0 + 4.0 + 16.0, 20.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(255),
+        SUCCESS_SOFT,
+        Stroke::new(1.0_f32, SUCCESS_BORDER),
+        egui::StrokeKind::Inside,
+    );
+    let ir = Rect::from_min_size(
+        egui::pos2(rect.left() + 8.0, rect.center().y - 5.5),
+        egui::vec2(11.0, 11.0),
+    );
+    icons::paint(ui.painter(), ir, Icon::Check, fg);
+    ui.painter().galley(
+        egui::pos2(rect.left() + 8.0 + 11.0 + 4.0, rect.center().y - g.size().y / 2.0),
+        g,
+        fg,
+    );
+}
+
+/// 任务行统计行：多段文字以 “ · ” 分隔，超宽单行省略
+fn stats_line(ui: &mut Ui, parts: &[(String, Color32, bool)], max_w: f32) {
+    if parts.is_empty() {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::default();
+    for (i, (text, color, strong)) in parts.iter().enumerate() {
+        if i > 0 {
+            job.append(
+                " · ",
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(FS_TINY),
+                    color: Color32::from_rgb(0x4E, 0x5B, 0x76),
+                    ..Default::default()
+                },
+            );
+        }
+        let font = if *strong {
+            semibold(FS_TINY)
+        } else {
+            egui::FontId::proportional(FS_TINY)
+        };
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font,
+                color: *color,
+                ..Default::default()
+            },
         );
     }
+    job.wrap.max_width = max_w;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    ui.add(egui::Label::new(job));
+}
+
+/// 已完成徽标文案：分离流任务带“已合并为 MP4”，单文件任务只写“已完成”
+fn done_chip_text(t: &Task) -> Option<String> {
+    if t.status != TaskStatus::Done {
+        return None;
+    }
+    Some(if t.is_progressive {
+        "已完成".to_string()
+    } else {
+        "已完成 · 已合并为 MP4".to_string()
+    })
+}
+
+/// 已完成任务的保存位置（取文件路径最后两级）
+fn task_location_text(t: &Task) -> String {
+    if let Some(fp) = t.file_path.as_ref().filter(|p| !p.is_empty()) {
+        let p = Path::new(fp);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let dir = p
+            .parent()
+            .and_then(|d| d.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !dir.is_empty() && !name.is_empty() {
+            return format!("{dir}\\{name}");
+        }
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if !t.out_base.is_empty() {
+        let dir = Path::new(&t.out_dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !dir.is_empty() {
+            return format!("{dir}\\{}", t.out_base);
+        }
+        return t.out_base.clone();
+    }
+    String::new()
+}
+
+/// 任务行右侧按钮组的总宽（与实际绘制同口径，供主体列预留宽度）
+fn task_buttons_width(ui: &Ui, t: &Task) -> f32 {
+    let text_w = |text: &str, icon: bool| -> f32 {
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(FS_TINY), TEXT);
+        let icon_w = if icon { 12.5 + 5.0 } else { 0.0 };
+        20.0 + icon_w + g.size().x
+    };
+    let gap = 6.0_f32;
+    let icon = 32.0_f32;
+    match t.status {
+        TaskStatus::Done => text_w("打开文件", true) + gap + text_w("打开文件夹", true) + gap + icon,
+        TaskStatus::Failed | TaskStatus::Canceled => text_w("重试", false) + gap + icon,
+        _ => icon,
+    }
+}
+
+/// 任务面板中的单行任务：缩略图 + 标题/规格/进度 + 右侧操作按钮
+fn task_row(
+    ui: &mut Ui,
+    t: &Task,
+    ctx: &egui::Context,
+    actions: &mut Vec<TaskAction>,
+    thumbs: &HashMap<String, egui::TextureHandle>,
+) {
+    let is_active = matches!(t.status, TaskStatus::Running | TaskStatus::Merging);
+    let title = if t.title.is_empty() {
+        t.url.clone()
+    } else {
+        t.title.clone()
+    };
+    let spec = if t.spec_chip.is_empty() {
+        match t.height {
+            Some(h) => format!("{h}P"),
+            None => t.variant_label.clone(),
+        }
+    } else {
+        t.spec_chip.clone()
+    };
+    let mut tip = t.variant_label.clone();
+    if !t.site.is_empty() {
+        tip.push_str(&format!("  ·  {}", t.site));
+    }
+    if !t.uploader.is_empty() {
+        tip.push_str(&format!("  ·  {}", t.uploader));
+    }
+    let done_text = done_chip_text(t);
+    let file_exists = t
+        .file_path
+        .as_ref()
+        .map(|p| Path::new(p).is_file())
+        .unwrap_or(false);
+
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let frame = egui::Frame::new()
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(R_SUBCARD))
+        .inner_margin(Margin {
+            left: 13,
+            right: 13,
+            top: if is_active { 13 } else { 12 },
+            bottom: if is_active { 13 } else { 12 },
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 13.0;
+                let (thumb_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(64.0, 36.0), egui::Sense::hover());
+                let tex = t
+                    .thumb_url
+                    .as_deref()
+                    .and_then(|u| thumbs.get(u));
+                paint_task_thumb(ui, thumb_rect, tex);
+
+                let btn_w = task_buttons_width(ui, t);
+                let main_w = (ui.available_width() - btn_w - 13.0).max(140.0);
+                // 预估主体列高度（请求略大于实际即可按内容收缩；避免 0 高度在水平居中布局里被下移）
+                let main_h = match t.status {
+                    TaskStatus::Running | TaskStatus::Merging => 58.0,
+                    TaskStatus::Done => 44.0,
+                    _ => 45.0,
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(main_w, main_h),
+                    Layout::top_down(Align::LEFT),
+                    |ui| {
+                        ui.set_width(main_w);
+                        // 第一行：任务名 + 规格标签 + 完成徽标 + 右对齐百分比
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let percent_txt = if is_active {
+                                format!("{:.0}%", t.progress.clamp(0.0, 1.0) * 100.0)
+                            } else {
+                                String::new()
+                            };
+                            let percent_w = if is_active { 42.0 } else { 0.0 };
+                            let spec_item_w = if spec.is_empty() {
+                                0.0
+                            } else {
+                                let g = ui.painter().layout_no_wrap(
+                                    spec.clone(),
+                                    semibold(FS_MICRO),
+                                    Color32::WHITE,
+                                );
+                                g.size().x + 14.0
+                            };
+                            let done_item_w = done_text
+                                .as_ref()
+                                .map(|dt| {
+                                    let g = ui.painter().layout_no_wrap(
+                                        dt.clone(),
+                                        semibold(FS_MICRO),
+                                        Color32::WHITE,
+                                    );
+                                    g.size().x + 11.0 + 4.0 + 16.0
+                                })
+                                .unwrap_or(0.0);
+                            let mut gaps = 0.0_f32;
+                            if percent_w > 0.0 {
+                                gaps += 8.0;
+                            }
+                            if spec_item_w > 0.0 {
+                                gaps += 8.0;
+                            }
+                            if done_item_w > 0.0 {
+                                gaps += 8.0;
+                            }
+                            let name_w =
+                                (main_w - percent_w - spec_item_w - done_item_w - gaps).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(name_w, 20.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.set_max_width(name_w);
+                                    let resp = ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&title)
+                                                .font(semibold(FS_BODY))
+                                                .color(Color32::from_rgb(0xE9, 0xEF, 0xFA)),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if !tip.is_empty() {
+                                        resp.on_hover_text(
+                                            RichText::new(&tip).size(FS_CAPTION).color(TEXT),
+                                        );
+                                    }
+                                },
+                            );
+                            if !spec.is_empty() {
+                                draw_spec_chip(ui, &spec);
+                            }
+                            if let Some(dt) = &done_text {
+                                draw_done_chip(ui, dt);
+                            }
+                            if is_active {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(percent_txt)
+                                            .font(bold(FS_HEADING))
+                                            .color(Color32::from_rgb(0x9B, 0xDD, 0xFF)),
+                                    );
+                                });
+                            }
+                        });
+
+                        // 进度条（仅进行中 / 合并中）
+                        if is_active {
+                            ui.add_space(7.0);
+                            let frac = t.progress.clamp(0.0, 1.0);
+                            let frac_anim = theme::anim_value(
+                                ctx,
+                                egui::Id::new(("task_progress", t.id)),
+                                frac,
+                                theme::T_CONTENT,
+                            );
+                            let (bar_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(main_w, 6.0),
+                                egui::Sense::hover(),
+                            );
+                            let p = ui.painter();
+                            p.rect_filled(bar_rect, CornerRadius::same(3), theme::rgba(255, 255, 255, 19));
+                            if frac_anim > 0.001 {
+                                let fill_w = (bar_rect.width() * frac_anim)
+                                    .max(6.0)
+                                    .min(bar_rect.width());
+                                let fill_rect = Rect::from_min_size(
+                                    bar_rect.left_top(),
+                                    egui::vec2(fill_w, 6.0),
+                                );
+                                p.add(theme::shadow_shape(
+                                    fill_rect,
+                                    3.0,
+                                    [0, 0],
+                                    12,
+                                    0,
+                                    theme::rgba(77, 141, 255, 204),
+                                ));
+                                p.add(theme::gradient_round_rect(
+                                    fill_rect,
+                                    3.0,
+                                    theme::GradientAxis::Horizontal,
+                                    &theme::GRAD_PROGRESS,
+                                ));
+                                let hl_w = 26.0_f32.min(fill_rect.width() * 0.4);
+                                if hl_w > 1.0 {
+                                    let hl = Rect::from_min_max(
+                                        egui::pos2(
+                                            fill_rect.right() - hl_w,
+                                            fill_rect.top() + 1.0,
+                                        ),
+                                        egui::pos2(fill_rect.right(), fill_rect.bottom() - 1.0),
+                                    );
+                                    p.add(theme::gradient_round_rect(
+                                        hl,
+                                        2.0,
+                                        theme::GradientAxis::Horizontal,
+                                        &[
+                                            (0.0, Color32::TRANSPARENT),
+                                            (1.0, theme::rgba(255, 255, 255, 140)),
+                                        ],
+                                    ));
+                                }
+                            }
+                        }
+
+                        // 统计行 / 状态说明行
+                        match t.status {
+                            TaskStatus::Running | TaskStatus::Merging => {
+                                ui.add_space(6.0);
+                                let mut parts: Vec<(String, Color32, bool)> = Vec::new();
+                                let num = Color32::from_rgb(0xBF, 0xCC, 0xE4);
+                                let dim = Color32::from_rgb(0x85, 0x94, 0xB2);
+                                if t.total > 0 {
+                                    parts.push((
+                                        format!(
+                                            "{} / {}",
+                                            human_bytes(t.downloaded as f64),
+                                            human_bytes(t.total as f64)
+                                        ),
+                                        num,
+                                        true,
+                                    ));
+                                } else if t.downloaded > 0 {
+                                    parts.push((human_bytes(t.downloaded as f64), num, true));
+                                }
+                                if let Some(sp) = t.speed_bps {
+                                    parts.push((format!("{}/s", human_bytes(sp)), num, true));
+                                }
+                                if let Some(eta) = t.eta_secs {
+                                    let eta_text = if eta < 60.0 {
+                                        format!("{:.0} 秒", eta)
+                                    } else {
+                                        human_duration(eta)
+                                    };
+                                    parts.push((format!("剩余约 {eta_text}"), dim, false));
+                                }
+                                if !t.stage_text.is_empty() {
+                                    parts.push((t.stage_text.clone(), dim, false));
+                                }
+                                stats_line(ui, &parts, main_w);
+                            }
+                            TaskStatus::Done => {
+                                ui.add_space(5.0);
+                                let mut parts: Vec<(String, Color32, bool)> = Vec::new();
+                                if let Some(sz) = t.file_size {
+                                    parts.push((
+                                        human_bytes(sz as f64),
+                                        Color32::from_rgb(0x9F, 0xB0, 0xCD),
+                                        true,
+                                    ));
+                                }
+                                let loc = task_location_text(t);
+                                if !loc.is_empty() {
+                                    parts.push((
+                                        format!("保存至 {loc}"),
+                                        Color32::from_rgb(0x85, 0x94, 0xB2),
+                                        false,
+                                    ));
+                                }
+                                if !file_exists {
+                                    parts.push((
+                                        "文件已被移动或删除".to_string(),
+                                        WARN,
+                                        false,
+                                    ));
+                                }
+                                stats_line(ui, &parts, main_w);
+                            }
+                            TaskStatus::Queued => {
+                                ui.add_space(6.0);
+                                stats_line(
+                                    ui,
+                                    &[(
+                                        "排队中，等待空闲下载位…".to_string(),
+                                        MUTED,
+                                        false,
+                                    )],
+                                    main_w,
+                                );
+                            }
+                            TaskStatus::Canceled => {
+                                ui.add_space(6.0);
+                                stats_line(
+                                    ui,
+                                    &[(
+                                        "已取消，可点“重试”断点续传".to_string(),
+                                        MUTED,
+                                        false,
+                                    )],
+                                    main_w,
+                                );
+                            }
+                            TaskStatus::Failed => {
+                                ui.add_space(6.0);
+                                let e = t.error.clone().unwrap_or_else(|| "失败".to_string());
+                                stats_line(ui, &[(format!("失败：{e}"), DANGER, false)], main_w);
+                            }
+                        }
+                    },
+                );
+
+                // 右侧操作按钮（right_to_left：先加的在最右）
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    match t.status {
+                        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Merging => {
+                            if theme::icon_button(ui, Icon::Close, true).clicked() {
+                                actions.push(TaskAction::Cancel(t.id));
+                            }
+                        }
+                        TaskStatus::Done => {
+                            if theme::icon_button(ui, Icon::Close, true).clicked() {
+                                actions.push(TaskAction::Remove(t.id));
+                            }
+                            if theme::text_button(ui, "打开文件夹", Some(Icon::Folder), true).clicked()
+                            {
+                                actions.push(TaskAction::OpenFolder(t.out_dir.clone()));
+                            }
+                            if theme::text_button(ui, "打开文件", Some(Icon::Play), file_exists)
+                                .clicked()
+                            {
+                                if let Some(p) = &t.file_path {
+                                    actions.push(TaskAction::OpenFile(p.clone()));
+                                }
+                            }
+                        }
+                        TaskStatus::Failed | TaskStatus::Canceled => {
+                            if theme::icon_button(ui, Icon::Close, true).clicked() {
+                                actions.push(TaskAction::Remove(t.id));
+                            }
+                            if theme::text_button(ui, "重试", None, true).clicked() {
+                                actions.push(TaskAction::Retry(t.id));
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+    let row_rect = frame.response.rect;
+    let hovered = ctx
+        .pointer_hover_pos()
+        .map_or(false, |p| row_rect.contains(p));
+    let mut shapes: Vec<egui::Shape> = Vec::with_capacity(4);
+    if is_active {
+        shapes.push(theme::shadow_shape(
+            row_rect,
+            R_SUBCARD as f32,
+            [0, 10],
+            26,
+            0,
+            theme::rgba(60, 120, 255, 90),
+        ));
+        shapes.push(theme::gradient_round_rect(
+            row_rect,
+            R_SUBCARD as f32,
+            theme::GradientAxis::Vertical,
+            &[(0.0, theme::CARD_ACTIVE_TOP), (1.0, theme::CARD_ACTIVE_BOTTOM)],
+        ));
+        shapes.push(egui::Shape::rect_stroke(
+            row_rect,
+            CornerRadius::same(R_SUBCARD),
+            Stroke::new(1.0_f32, theme::CARD_ACTIVE_BORDER),
+            egui::StrokeKind::Inside,
+        ));
+    } else {
+        shapes.push(egui::Shape::rect_filled(
+            row_rect,
+            CornerRadius::same(R_SUBCARD),
+            theme::rgba(255, 255, 255, if hovered { 15 } else { 8 }),
+        ));
+        shapes.push(egui::Shape::rect_stroke(
+            row_rect,
+            CornerRadius::same(R_SUBCARD),
+            Stroke::new(
+                1.0_f32,
+                if hovered {
+                    theme::ROW_BORDER_HOVER
+                } else {
+                    theme::ROW_BORDER
+                },
+            ),
+            egui::StrokeKind::Inside,
+        ));
+    }
+    ui.painter().set(bg_idx, egui::Shape::Vec(shapes));
 }
 
 /// 渲染单个参数维度的下拉框（清晰度 / 视频编码 / 视频格式 / 帧率 / 动态范围 / 下载形态）；
@@ -3274,19 +4739,20 @@ fn advanced_params_body(ui: &mut Ui, a: &Analysis, selected: &mut usize, id_salt
     let (spec_line, extra_line) = variants::summary_lines(a);
     egui::Frame::new()
         .fill(SUCCESS_SOFT)
+        .stroke(Stroke::new(1.0_f32, SUCCESS_BORDER))
         .corner_radius(CornerRadius::same(R_CONTROL))
-        .inner_margin(Margin::symmetric(12, 8))
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.add(
                 egui::Label::new(
-                    RichText::new(&spec_line).size(FS_CAPTION).color(SUCCESS),
+                    RichText::new(&spec_line).size(FS_CAPTION).color(SUCCESS_TEXT),
                 )
                 .wrap(),
             );
             ui.add(
                 egui::Label::new(
-                    RichText::new(&extra_line).size(FS_CAPTION).color(SUCCESS),
+                    RichText::new(&extra_line).size(FS_CAPTION).color(SUCCESS_TEXT),
                 )
                 .wrap(),
             );
@@ -3318,13 +4784,90 @@ fn site_line(ui: &mut Ui, tag: &str, text: &str) {
     });
 }
 
-fn status_colors(s: TaskStatus) -> (Color32, Color32) {
-    match s {
-        TaskStatus::Queued => (MUTED, CARD_2),
-        TaskStatus::Running | TaskStatus::Merging => (ACCENT, ACCENT_SOFT),
-        TaskStatus::Done => (SUCCESS, SUCCESS_SOFT),
-        TaskStatus::Failed => (DANGER, DANGER_SOFT),
-        TaskStatus::Canceled => (MUTED, CARD_2),
+/// 仅调试构建：界面核对用的样例 Variant
+#[cfg(debug_assertions)]
+fn snapshot_variant(
+    id: &str,
+    label: &str,
+    height: u32,
+    codec: &str,
+    codec_rank: u8,
+    video_kbps: f64,
+    audio_kbps: f64,
+    progressive: bool,
+) -> Variant {
+    Variant {
+        id: id.to_string(),
+        label: label.to_string(),
+        detail: format!(
+            "视频流：{codec} {height}P · {video_kbps:.0} kbps；音频流：AAC · {audio_kbps:.0} kbps；FFmpeg 自动合并保存"
+        ),
+        format_selector: if progressive {
+            "22".to_string()
+        } else {
+            "30080+30280".to_string()
+        },
+        video_format_id: Some("30080".into()),
+        audio_format_id: if progressive { None } else { Some("30280".into()) },
+        progressive,
+        height: Some(height),
+        width: Some(height * 16 / 9),
+        fps: Some(30.0),
+        codec_label: codec.to_string(),
+        codec_rank,
+        dr_rank: 0,
+        video_kbps: Some(video_kbps),
+        audio_kbps: if audio_kbps > 0.0 { Some(audio_kbps) } else { None },
+        audio_codec_label: if progressive { None } else { Some("AAC".into()) },
+        video_bytes: None,
+        audio_bytes: None,
+        est_bytes: None,
+        ext: "mp4".into(),
+        video_url: None,
+        audio_url: None,
+        video_protocol: None,
+        audio_protocol: None,
+        requires_headers: false,
+        is_manifest: false,
+    }
+}
+
+/// 任务行规格标签拼装：分辨率 · 编码 （ · FFmpeg 合并）
+fn build_spec_chip(res_tag: Option<String>, codec: &str, progressive: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(tag) = res_tag {
+        parts.push(tag);
+    }
+    if !codec.trim().is_empty() {
+        parts.push(codec.to_string());
+    }
+    if !progressive {
+        parts.push("FFmpeg 合并".into());
+    }
+    parts.join(" · ")
+}
+
+/// 任务行规格标签：由 Variant 生成
+fn task_spec_chip(v: &Variant) -> String {
+    build_spec_chip(v.res_tag(), &v.codec_label, v.progressive)
+}
+
+/// 任务面板计数徽标文案：按真实计数拼接，全 0 时返回 None（不画徽标）
+fn task_counts_badge(running: usize, done: usize, failed: usize) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if running > 0 {
+        parts.push(format!("{running} 进行中"));
+    }
+    if done > 0 {
+        parts.push(format!("{done} 已完成"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} 失败"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
     }
 }
 
@@ -3350,6 +4893,170 @@ fn make_unique_base(dir: &Path, base: &str) -> String {
         }
     }
     format!("{base} ({})", now_ts())
+}
+
+// ====================== 主界面绘制辅助 ======================
+
+/// 预览卡元信息项：14px 图标 + 加粗数值 + 可选后缀
+fn meta_item(ui: &mut Ui, icon: Icon, value: &str, suffix: Option<&str>) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let (ir, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+        icons::paint(ui.painter(), ir, icon, Color32::from_rgb(0x6B, 0x7D, 0xA2));
+        ui.label(
+            RichText::new(value)
+                .font(semibold(FS_SMALL))
+                .color(Color32::from_rgb(0xBC, 0xC9, 0xE0)),
+        );
+        if let Some(sx) = suffix {
+            ui.label(
+                RichText::new(sx)
+                    .size(FS_SMALL)
+                    .color(Color32::from_rgb(0x8D, 0x9B, 0xB6)),
+            );
+        }
+    });
+}
+
+/// 封面角标宽度
+fn cover_badge_size(painter: &egui::Painter, text: &str) -> egui::Vec2 {
+    let g = painter.layout_no_wrap(text.to_owned(), semibold(FS_BADGE), Color32::WHITE);
+    egui::vec2(g.size().x + 16.0, 24.0)
+}
+
+/// 封面角标：清晰度用渐变底，时长用深色玻璃底
+fn draw_cover_badge(painter: &egui::Painter, pos: Pos2, text: &str, is_res: bool) {
+    let g = painter.layout_no_wrap(text.to_owned(), semibold(FS_BADGE), Color32::WHITE);
+    let w = g.size().x + 16.0;
+    let rect = Rect::from_min_size(pos, egui::vec2(w, 24.0));
+    if is_res {
+        painter.add(theme::gradient_round_rect(
+            rect,
+            7.0,
+            theme::GradientAxis::Diagonal,
+            &theme::GRAD_BADGE,
+        ));
+    } else {
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            theme::rgba(7, 10, 17, 158),
+            Stroke::new(1.0_f32, theme::rgba(255, 255, 255, 41)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.galley(
+        egui::pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0),
+        g,
+        Color32::WHITE,
+    );
+}
+
+/// 琥珀色提示条容器：图标顶对齐 + 内容列
+fn notice_box(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(WARN_SOFT)
+        .stroke(Stroke::new(1.0_f32, WARN_BORDER))
+        .corner_radius(CornerRadius::same(R_CONTROL))
+        .inner_margin(Margin::symmetric(13, 12))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                let (ir, _) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                icons::paint(ui.painter(), ir, Icon::AlertTriangle, WARN);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    add(ui)
+                });
+            });
+        });
+}
+
+/// 提示条文案：第一个中文冒号前加粗为亮琥珀色，其余为常规琥珀色
+fn notice_job(text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let rest_fmt = egui::TextFormat {
+        font_id: egui::FontId::proportional(FS_SMALL),
+        color: WARN_TEXT,
+        ..Default::default()
+    };
+    if let Some((prefix, rest)) = text.split_once('：') {
+        job.append(
+            &format!("{prefix}："),
+            0.0,
+            egui::TextFormat {
+                font_id: semibold(FS_SMALL),
+                color: WARN_STRONG,
+                ..Default::default()
+            },
+        );
+        job.append(rest, 0.0, rest_fmt);
+    } else {
+        job.append(text, 0.0, rest_fmt);
+    }
+    job
+}
+
+/// 操作行右侧“保存到 …”路径胶囊：路径按可用宽度省略，悬停显示完整路径
+fn save_path_pill(ui: &mut Ui, path: &str) -> egui::Response {
+    let painter = ui.painter();
+    let label_fg = Color32::from_rgb(0x8C, 0x9B, 0xB6);
+    let label_g = painter.layout_no_wrap(
+        "保存到".to_owned(),
+        egui::FontId::proportional(FS_CAPTION),
+        label_fg,
+    );
+    let icon_w = 14.0_f32;
+    let gap = 8.0_f32;
+    let pad = 12.0_f32;
+    let fixed = pad * 2.0 + icon_w + gap + label_g.size().x + gap;
+    let avail = ui.available_width();
+    let max_w = (avail - 4.0).max(160.0);
+    let path_max = (max_w - fixed).max(60.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        path,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::new(FS_TINY, egui::FontFamily::Monospace),
+            color: Color32::from_rgb(0xB9, 0xC6, 0xDD),
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = path_max;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    let path_g = ui.painter().layout_job(job);
+    let total_w = (fixed + path_g.size().x).min(max_w).max(120.0);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(total_w, 38.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect(
+        rect,
+        CornerRadius::same(10),
+        theme::rgba(255, 255, 255, 8),
+        Stroke::new(1.0_f32, theme::rgba(255, 255, 255, 17)),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + pad;
+    let ir = Rect::from_min_size(egui::pos2(x, rect.center().y - 7.0), egui::vec2(14.0, 14.0));
+    icons::paint(p, ir, Icon::Folder, Color32::from_rgb(0x7D, 0x90, 0xB3));
+    x += icon_w + gap;
+    let lh = label_g.size().y;
+    p.galley(
+        egui::pos2(x, rect.center().y - lh / 2.0),
+        label_g.clone(),
+        label_fg,
+    );
+    x += label_g.size().x + gap;
+    let ph = path_g.size().y;
+    p.galley(
+        egui::pos2(x, rect.center().y - ph / 2.0),
+        path_g,
+        Color32::from_rgb(0xB9, 0xC6, 0xDD),
+    );
+    resp.on_hover_text(RichText::new(path.to_owned()).size(FS_CAPTION).color(TEXT))
 }
 
 fn fetch_thumb(url: &str, referer: Option<&str>) -> Result<(Vec<u8>, u32, u32), String> {
@@ -3378,4 +5085,47 @@ fn fetch_thumb(url: &str, referer: Option<&str>) -> Result<(Vec<u8>, u32, u32), 
     let rgba = img.to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((rgba.into_raw(), w, h))
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn spec_chip_joins_res_codec_and_merge() {
+        assert_eq!(
+            build_spec_chip(Some("1080P".into()), "HEVC", false),
+            "1080P · HEVC · FFmpeg 合并"
+        );
+        assert_eq!(
+            build_spec_chip(Some("1080P".into()), "H.264", true),
+            "1080P · H.264"
+        );
+        assert_eq!(build_spec_chip(None, "  ", true), "");
+    }
+
+    #[test]
+    fn task_counts_badge_texts() {
+        assert_eq!(task_counts_badge(0, 0, 0), None);
+        assert_eq!(
+            task_counts_badge(1, 1, 0),
+            Some("1 进行中 · 1 已完成".to_string())
+        );
+        assert_eq!(
+            task_counts_badge(0, 2, 1),
+            Some("2 已完成 · 1 失败".to_string())
+        );
+    }
+
+    #[test]
+    fn done_chip_text_depends_on_progressive() {
+        let mut t = Task::default();
+        t.status = TaskStatus::Done;
+        t.is_progressive = false;
+        assert_eq!(done_chip_text(&t).as_deref(), Some("已完成 · 已合并为 MP4"));
+        t.is_progressive = true;
+        assert_eq!(done_chip_text(&t).as_deref(), Some("已完成"));
+        t.status = TaskStatus::Running;
+        assert_eq!(done_chip_text(&t), None);
+    }
 }

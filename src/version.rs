@@ -6,7 +6,7 @@
 /// build.rs 注入的展示版本：正式构建形如 `0.1.01`，本地开发构建形如 `0.1.00-dev`
 pub const BUILD_VERSION: &str = env!("ANYVIDEO_BUILD_VERSION");
 
-/// 是否为 CI 注入版本的正式构建（本地构建不启用自动检查与一键安装）
+/// 是否为 CI 注入版本的正式构建（仅用于界面上的版本标识；开发构建同样支持自动检查与一键更新）
 pub const IS_RELEASE_BUILD: bool = option_env!("ANYVIDEO_RELEASE_BUILD").is_some();
 
 pub const USER_AGENT: &str = concat!("AnyVideo/", env!("ANYVIDEO_BUILD_VERSION"), " (Windows; Rust)");
