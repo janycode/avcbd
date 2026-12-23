@@ -26,10 +26,12 @@ pub struct Settings {
     pub proxy: String,
     pub yt_dlp_path: String,
     pub ffmpeg_dir: String,
-    /// 启动时自动检查 Application Update（每天最多一次）
-    pub auto_check_update: bool,
-    /// 上次检查 Application Update 的 Unix 时间戳（秒）
+    /// 上次成功检查 Application Update 的 Unix 时间戳（秒）
     pub last_update_check: i64,
+    /// 上次发起 Application Update 检查的 Unix 时间戳（秒），失败后据此做短间隔重试
+    pub last_update_attempt: i64,
+    /// 已在后台下载完成、等待重启生效的版本号（空表示无）
+    pub pending_update_version: String,
 }
 
 impl Default for Settings {
@@ -42,8 +44,9 @@ impl Default for Settings {
             proxy: String::new(),
             yt_dlp_path: String::new(),
             ffmpeg_dir: String::new(),
-            auto_check_update: true,
             last_update_check: 0,
+            last_update_attempt: 0,
+            pending_update_version: String::new(),
         }
     }
 }
@@ -356,7 +359,7 @@ pub enum Event {
         total: Option<u64>,
     },
     UpdateDownloaded {
-        result: Result<(), String>,
+        result: Result<ReleaseInfo, String>,
     },
 }
 
@@ -376,5 +379,15 @@ mod tests {
         assert_eq!(s.effective_concurrency(), CONCURRENCY_MIN);
         s.concurrency = CONCURRENCY_MAX + 5;
         assert_eq!(s.effective_concurrency(), CONCURRENCY_MAX);
+    }
+
+    #[test]
+    fn settings_deserialize_old_json_keeps_new_update_defaults() {
+        let json = r#"{"auto_check_update": true, "last_update_check": 123, "concurrency": 3}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.concurrency, 3);
+        assert_eq!(s.last_update_check, 123);
+        assert_eq!(s.last_update_attempt, 0);
+        assert!(s.pending_update_version.is_empty());
     }
 }

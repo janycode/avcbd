@@ -10,13 +10,17 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/janycode/avcbd/releases/latest";
 /// Release 中供 Application Update 使用的独立资产名（不随版本变化）
 pub const UPDATE_ASSET_NAME: &str = "AnyVideo.exe";
-/// 启动自动检查的最小间隔：24 小时
+/// 成功检查后的检查间隔：24 小时
 pub const DAILY_CHECK_SECS: i64 = 24 * 3600;
+/// 检查或下载失败后的重试间隔：30 分钟
+pub const RETRY_CHECK_SECS: i64 = 30 * 60;
+/// 后台更新下载限速：256 KB/s，避免影响正常视频下载
+pub const BACKGROUND_DOWNLOAD_BYTES_PER_SEC: u64 = 256 * 1024;
 
 fn build_agent(proxy: &str) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new()
@@ -105,16 +109,49 @@ fn prepare_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
     Some((exe, old, new))
 }
 
-/// 启动时清理上一次成功更新留下的 `.old` 备份与残留的 `.new`
-pub fn cleanup_leftovers() {
+/// 下载中的临时文件路径：`AnyVideo.exe.new.part`
+fn part_path(new: &Path) -> PathBuf {
+    let mut s = new.as_os_str().to_os_string();
+    s.push(".part");
+    PathBuf::from(s)
+}
+
+/// 启动时清理 `.old` 备份与未完成的 `.part`；`.new` 仅在有效 PE 时保留并返回 true
+pub fn cleanup_leftovers() -> bool {
     if let Some((_exe, old, new)) = prepare_paths() {
         if old.is_file() {
             let _ = fs::remove_file(&old);
         }
+        let part = part_path(&new);
+        if part.is_file() {
+            let _ = fs::remove_file(&part);
+        }
+        if new.is_file() {
+            if is_valid_pe_file(&new) {
+                return true;
+            }
+            let _ = fs::remove_file(&new);
+        }
+    }
+    false
+}
+
+/// 删除已下载但不再使用的 `.new`（版本已生效或版本号失效时调用）
+pub fn remove_pending_exe() {
+    if let Some((_exe, _old, new)) = prepare_paths() {
         if new.is_file() {
             let _ = fs::remove_file(&new);
         }
     }
+}
+
+/// 按目标下载速率（字节/秒）计算当前进度还需等待的时长，用于后台限速下载
+fn throttle_wait(done: u64, elapsed: Duration, bytes_per_sec: u64) -> Duration {
+    if bytes_per_sec == 0 {
+        return Duration::ZERO;
+    }
+    let target = Duration::from_secs_f64(done as f64 / bytes_per_sec as f64);
+    target.saturating_sub(elapsed)
 }
 
 /// 校验一段字节是否是有效 PE 文件头（MZ + PE\0\0）
@@ -133,7 +170,7 @@ fn is_valid_pe_file(path: &Path) -> bool {
     fs::read(path).map(|d| is_valid_pe(&d)).unwrap_or(false)
 }
 
-/// 下载 Release 的独立 `AnyVideo.exe` 到同目录 `.new`，校验大小与 PE 头
+/// 后台限速下载 Release 的独立 `AnyVideo.exe`：先写 `.new.part`，校验大小与 PE 头后改名为 `.new`
 pub fn download_update_asset(
     proxy: &str,
     release: &ReleaseInfo,
@@ -141,8 +178,12 @@ pub fn download_update_asset(
 ) -> Result<PathBuf, String> {
     let (exe, _old, new_path) =
         prepare_paths().ok_or_else(|| "无法定位当前程序所在目录".to_string())?;
+    let part_path = part_path(&new_path);
     if new_path.exists() {
         let _ = fs::remove_file(&new_path);
+    }
+    if part_path.exists() {
+        let _ = fs::remove_file(&part_path);
     }
     let agent = build_agent(proxy)?;
     let resp = agent
@@ -164,42 +205,51 @@ pub fn download_update_asset(
         .parent()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let mut file = fs::File::create(&new_path).map_err(|e| {
+    let mut file = fs::File::create(&part_path).map_err(|e| {
         format!(
             "无法写入程序目录（{dir_text}）：{e}。请确认 AnyVideo.exe 所在文件夹可写，或前往 Release 页面手动下载。"
         )
     })?;
     let mut buf = [0u8; 64 * 1024];
     let mut done = 0u64;
+    let started = Instant::now();
     loop {
         let n = match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) => {
                 drop(file);
-                let _ = fs::remove_file(&new_path);
+                let _ = fs::remove_file(&part_path);
                 return Err(format!("下载新版本中断：{e}"));
             }
         };
         if let Err(e) = file.write_all(&buf[..n]) {
             drop(file);
-            let _ = fs::remove_file(&new_path);
+            let _ = fs::remove_file(&part_path);
             return Err(format!("写入新版本程序失败：{e}"));
         }
         done += n as u64;
         progress(done, total);
+        let wait = throttle_wait(done, started.elapsed(), BACKGROUND_DOWNLOAD_BYTES_PER_SEC);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
+        }
     }
     drop(file);
     let expected = total.or(release.exe_size);
     if let Some(t) = expected {
         if done < t {
-            let _ = fs::remove_file(&new_path);
+            let _ = fs::remove_file(&part_path);
             return Err(format!("下载不完整：{done}/{t} 字节"));
         }
     }
-    if !is_valid_pe_file(&new_path) {
-        let _ = fs::remove_file(&new_path);
+    if !is_valid_pe_file(&part_path) {
+        let _ = fs::remove_file(&part_path);
         return Err("下载的文件不是有效的 Windows 可执行文件，已放弃替换".to_string());
+    }
+    if let Err(e) = fs::rename(&part_path, &new_path) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("保存新版本程序失败：{e}"));
     }
     Ok(new_path)
 }
@@ -412,5 +462,24 @@ mod tests {
         let bytes = script_file_bytes(&script);
         assert!(bytes.starts_with(&[0xEF, 0xBB, 0xBF]));
         assert_eq!(&bytes[3..], script.as_bytes());
+    }
+
+    #[test]
+    fn background_throttle_waits_to_target_rate() {
+        let rate = BACKGROUND_DOWNLOAD_BYTES_PER_SEC;
+        let wait = throttle_wait(rate / 2, Duration::from_millis(250), rate);
+        assert!(wait >= Duration::from_millis(240) && wait <= Duration::from_millis(260));
+        assert_eq!(
+            throttle_wait(rate / 2, Duration::from_secs(2), rate),
+            Duration::ZERO
+        );
+        assert_eq!(throttle_wait(0, Duration::ZERO, rate), Duration::ZERO);
+        assert_eq!(throttle_wait(1024, Duration::ZERO, 0), Duration::ZERO);
+    }
+
+    #[test]
+    fn part_path_appends_suffix() {
+        let p = part_path(Path::new(r"C:\Tools\AnyVideo.exe.new"));
+        assert_eq!(p, PathBuf::from(r"C:\Tools\AnyVideo.exe.new.part"));
     }
 }

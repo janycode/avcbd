@@ -157,3 +157,21 @@ jobs:
             gh release create $tag $zip $exe --title "AnyVideo $tag" --generate-notes
           }
           if ($LASTEXITCODE -ne 0) { throw "publish release $tag failed" }
+
+      - name: 企业微信通知发布成功
+        if: success()
+        shell: pwsh
+        env:
+          WEBHOOK: ${{ secrets.QYWX_WEBHOOK_URL }}
+          BEFORE_COMMIT: ${{ github.event.before }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File .github/scripts/notify_qywx.ps1 -Status success
+
+      - name: 企业微信通知发布失败
+        if: failure()
+        shell: pwsh
+        env:
+          WEBHOOK: ${{ secrets.QYWX_WEBHOOK_URL }}
+          BEFORE_COMMIT: ${{ github.event.before }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File .github/scripts/notify_qywx.ps1 -Status failure

@@ -98,7 +98,7 @@ YouTube（含 clip）、TikTok、X（Twitter）、Instagram、Facebook、Reddit�
 - **各站点登录字段说明**：设置页固定列出各视频网站需要粘贴的登录字段（如哔哩哔哩 SESSDATA、X auth_token + ct0、Instagram sessionid、TikTok sid_tt 等）与获取方式；解析完成后预览卡底部还有默认收起的「登录凭据说明」折叠区（需要粘贴的字段、获取方式、当前登录状态）。
 - **下载历史**：完成 / 失败 / 取消的任务持久化，重启后仍可查看与打开文件。
 - **托管引擎（Managed Engine）**：程序自动定位 `bin/yt-dlp.exe`、`bin/ffmpeg.exe`、`bin/ffprobe.exe`；缺失时自动补下载；设置中可一键更新 yt-dlp、重新检测、手动指定路径。
-- **软件本体更新（Application Update）**：启动时每天自动检查一次 GitHub 最新 Release（可关闭），也可在「设置 → 软件更新」手动检查；发现新版本后由用户确认下载独立 `AnyVideo.exe`，校验后自动替换并重启，失败自动回滚。只替换程序本体，不动 `bin\` 引擎与用户数据。开发构建与正式构建一致支持自动检查与一键安装，更新后即变为对应的正式版本。
+- **软件本体更新（Application Update）**：程序启动时与运行期间每天自动检查一次 GitHub 最新 Release（不再提供关闭开关），也可在“设置 - 软件更新”手动检查；发现新版本后自动在后台限速（约 256 KB/s）下载独立 `AnyVideo.exe`，校验通过后弹窗提醒重启；点“立即重启更新”时若有进行中的下载任务会先二次确认，点“稍后提醒”保留已下载文件，下次启动或满 24 小时再次提醒；替换失败自动回滚。只替换程序本体，不动 `bin\` 引擎与用户数据。开发构建与正式构建一致，更新后即变为对应的正式版本。
 - **设置页支持站点小字**：在「设置 → 支持的视频网站」中以小字列出国内 / 海外 / 通用清单与数量说明。
 - **可读错误提示**：不支持链接、需要登录、网络 / 代理、档位不可用、视频不存在、浏览器 Cookie 读取失败等都会转换为中文说明。
 
@@ -140,7 +140,7 @@ dist\AnyVideo\
 | 并发下载数 | 1–10，默认 2 |
 | 代理 | 如 `http://127.0.0.1:7890`、`socks5://127.0.0.1:1080`，留空直连 |
 | 下载引擎 | 查看 yt-dlp 版本与 FFmpeg 状态；检查 yt-dlp 更新；重新检测；打开工具目录；高级：手动指定 yt-dlp.exe / FFmpeg 目录 |
-| 软件更新 | 查看当前 Build Version；手动检查新版本并「下载并安装」（只替换 `AnyVideo.exe`，需无进行中的下载任务）；开关「启动时自动检查更新（每天最多一次）」；开发构建与正式构建均可自动检查与一键安装 |
+| 软件更新 | 查看当前 Build Version；手动检查新版本（自动在后台限速下载，完成后弹窗提醒“立即重启更新”或“稍后提醒”；有进行中的下载任务时重启前二次确认）；只替换 `AnyVideo.exe`；开发构建与正式构建均可自动检查、更新与重启提醒 |
 | 支持的视频网站 | 小字列出当前引擎内置的国内 / 海外 / 通用清单与数量、边界说明 |
 
 数据目录：`%LOCALAPPDATA%\AnyVideo\`（`settings.json` 设置、`history.json` 下载历史、`cookies.txt` 临时 Cookie、`bin\` 自动补下载的引擎）。凭据只保存在本机，不会上传。
@@ -164,7 +164,8 @@ dist\AnyVideo\
 
 ```
 VERSION             仓库根版本文件：只写 x.y（如 0.1），zz 由 CI 按已有 tag 推导
-.github/workflows/release.yml  推送 main（忽略纯文档）或手动触发：测试 → 构建 → 打包 → 发布 Release
+.github/workflows/release.yml  推送 main（忽略纯文档）或手动触发：测试 → 构建 → 打包 → 发布 Release → 企业微信通知
+.github/scripts/notify_qywx.ps1  发布结果企业微信通知脚本：发送 text 消息，未配置或发送失败不影响发布
 packaging/使用说明.txt          使用说明模板，CI 打包时把 {{VERSION}} 替换为 Build Version
 docs/screenshots/main.png       README 界面截图（主界面）
 assets/
@@ -182,7 +183,7 @@ src/
 ├── engine.rs       yt-dlp 子进程：解析（-J）、下载（进度模板逐行解析）、合并、取消、错误翻译
 ├── extractor.rs    Extractor trait + ExtractorRegistry + YtDlpExtractor（默认实现）
 ├── tools.rs        Managed Engine 定位、版本探测、缺失自动补下载、yt-dlp 更新
-├── update.rs       Application Update：检查最新 Release、下载独立 AnyVideo.exe、PE 校验、PowerShell 自替换与回滚
+├── update.rs       Application Update：检查最新 Release、后台限速下载独立 AnyVideo.exe（.new.part 校验后转 .new）、PE 校验、PowerShell 自替换与回滚
 ├── version.rs      Build Version（x.y.zz）解析/比较，当前构建版本与是否正式构建
 ├── cookies.rs      Login State → cookies.txt（Cookie 字符串自动转 Netscape 格式）
 ├── session.rs      启动自检：浏览器安装 / 运行状态、遍历浏览器探测 B 站登录态与会员标记（粘贴 Cookie、本地 CDP 远程调试端口、yt-dlp 导出）
@@ -234,8 +235,8 @@ registry.register(Box::new(MySiteExtractor));
 ## 开发与构建
 
 ```powershell
-cargo test                 # 56 个单元测试：Variant 排序与未知编码格式、下载参数下拉选择、解析摘要、Thunder、Cookie、错误映射、进度解析、B 站番剧合集解析（ss 链接识别 / 剧集接口 JSON 解析 / 短 Cookie 头）、启动自检与站点字段匹配、CDP WebSocket 客户端、Build Version、Release 解析、自替换脚本、并发下载数上下限等
-cargo run --bin AnyVideo   # 调试运行 GUI（带控制台，便于看日志；显示 0.1.00-dev，同样支持自动检查与一键更新）
+cargo test                 # 62 个单元测试：Variant 排序与未知编码格式、下载参数下拉选择、解析摘要、Thunder、Cookie、错误映射、进度解析、B 站番剧合集解析（ss 链接识别 / 剧集接口 JSON 解析 / 短 Cookie 头）、启动自检与站点字段匹配、CDP WebSocket 客户端、Build Version、Release 解析、后台限速、自替换脚本、并发下载数上下限等
+cargo run --bin AnyVideo   # 调试运行 GUI（带控制台，便于看日志；显示 0.1.00-dev，同样支持自动检查与后台下载更新）
 cargo run --bin avcli -- session [--browser edge|chrome|firefox] [--cookie "SESSDATA=..."]
 cargo run --bin avcli -- analyze "https://www.bilibili.com/video/BV1VxU8zmEXE/"
 cargo run --bin avcli -- download "<url>" "30080+30280" ".\out" --base "demo [1080P]"
@@ -249,6 +250,7 @@ $env:ANYVIDEO_VERSION = "0.1.01"; cargo build --release --locked --bin AnyVideo 
 - 推送到 `main` 自动触发（纯文档改动 `**.md`、`docs/**`、`LICENSE`、`.gitignore` 经 `paths-ignore` 跳过；也可手动 `workflow_dispatch`）。
 - 流程：`cargo test --locked` → `cargo build --release --locked --bin AnyVideo` → 现场拉取最新 yt-dlp 与 FFmpeg essentials → 打包 `AnyVideo-v<x.y.zz>-win64.zip`（解压得到 `AnyVideo\` 目录，含 `使用说明.txt`）→ 打 tag `v<x.y.zz>` → 创建 Release（标题 `AnyVideo v<x.y.zz>`，自动生成说明），同时附独立资产 `AnyVideo.exe` 供 Application Update 使用。
 - 同一 commit 至多对应一个 Build Version：测试或构建失败不留 tag；重跑或对已发布 commit 手动 dispatch 会复用已有版本并覆盖资产；要发新号请推新提交。
+- 发布流程结束后推送企业微信通知：读取仓库 Secret `QYWX_WEBHOOK_URL`（企业微信机器人 Webhook 地址），成功与失败各一条纯文本消息，包含项目、分支、运行日志链接与最近提交记录；成功消息另含版本 tag 与 Release 页面链接。未配置该 Secret 时跳过通知，通知发送异常不影响 Release 结果。
 - 本地手工打包绿色版仍可按需操作：复制 `target\release\AnyVideo.exe` 到 `dist\AnyVideo\`，在 `bin\` 放好 `yt-dlp.exe`、`ffmpeg.exe`、`ffprobe.exe`，把 `packaging/使用说明.txt` 的 `{{VERSION}}` 替换为版本号后保存为 `dist\AnyVideo\使用说明.txt`。
 
 ## v1.1 规划（未包含在本版）

@@ -35,8 +35,8 @@ enum UpdatePhase {
     Idle,
     Checking,
     UpToDate,
-    Available,
     Downloading,
+    Downloaded,
     Failed(String),
 }
 
@@ -111,6 +111,14 @@ pub struct AnyVideoApp {
     update_release: Option<ReleaseInfo>,
     update_progress: (u64, Option<u64>),
     update_error: Option<String>,
+    /// 重启提醒弹窗是否正在显示
+    update_dialog_open: bool,
+    /// 用户点“稍后提醒”后的静默截止时间（秒）；重启后归零，下次启动会再次弹窗
+    update_snooze_until: i64,
+    /// 弹窗是否处于“有下载任务进行中，二次确认重启”状态
+    update_restart_confirm: bool,
+    /// 是否启用自动检查更新（仅调试界面截图模式关闭）
+    auto_update_enabled: bool,
 
     session: SessionStatus,
     session_recheck_pending: bool,
@@ -183,6 +191,10 @@ impl AnyVideoApp {
             update_release: None,
             update_progress: (0, None),
             update_error: None,
+            update_dialog_open: false,
+            update_snooze_until: 0,
+            update_restart_confirm: false,
+            auto_update_enabled: true,
             session: SessionStatus {
                 checking: false,
                 browsers: Vec::new(),
@@ -211,12 +223,30 @@ impl AnyVideoApp {
         #[cfg(debug_assertions)]
         if let Ok(mode) = std::env::var("ANYVIDEO_UI_SNAPSHOT") {
             app.tools.lock().unwrap().ready = true;
+            app.auto_update_enabled = false;
             if mode != "empty" {
                 app.apply_ui_snapshot_fixture(&cc.egui_ctx);
             }
             return app;
         }
-        update_mod::cleanup_leftovers();
+        // 启动清理：保留校验有效的 .new；待重启版本已生效或失效时清掉残留
+        let has_valid_new = update_mod::cleanup_leftovers();
+        let pending_version = app.settings.pending_update_version.trim().to_string();
+        let pending_valid = has_valid_new
+            && !pending_version.is_empty()
+            && version::is_newer_available(version::BUILD_VERSION, &pending_version);
+        if pending_valid {
+            app.update_phase = UpdatePhase::Downloaded;
+            app.update_dialog_open = true;
+        } else {
+            if has_valid_new {
+                update_mod::remove_pending_exe();
+            }
+            if !app.settings.pending_update_version.is_empty() {
+                app.settings.pending_update_version.clear();
+                app.persist_settings();
+            }
+        }
         app.spawn_init_tools(&cc.egui_ctx);
         app.maybe_auto_check_update(&cc.egui_ctx);
         app.spawn_session_check(&cc.egui_ctx);
@@ -634,12 +664,19 @@ impl AnyVideoApp {
 
     // ====================== Application Update ======================
 
-    /// 启动时后台静默检查：开启自动检查且距上次检查满 24 小时（开发构建与正式构建一致）
+    /// 启动时与运行期间定时检查：成功检查后每隔 24 小时再查，失败按 30 分钟重试
     fn maybe_auto_check_update(&mut self, ctx: &egui::Context) {
-        if !self.settings.auto_check_update {
+        if matches!(
+            self.update_phase,
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Downloaded
+        ) {
             return;
         }
-        if now_ts() - self.settings.last_update_check < update_mod::DAILY_CHECK_SECS {
+        let now = now_ts();
+        if now - self.settings.last_update_check < update_mod::DAILY_CHECK_SECS {
+            return;
+        }
+        if now - self.settings.last_update_attempt < update_mod::RETRY_CHECK_SECS {
             return;
         }
         self.spawn_update_check(ctx, true);
@@ -648,13 +685,13 @@ impl AnyVideoApp {
     fn spawn_update_check(&mut self, ctx: &egui::Context, silent: bool) {
         if matches!(
             self.update_phase,
-            UpdatePhase::Checking | UpdatePhase::Downloading
+            UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Downloaded
         ) {
             return;
         }
         self.update_phase = UpdatePhase::Checking;
         self.update_error = None;
-        self.settings.last_update_check = now_ts();
+        self.settings.last_update_attempt = now_ts();
         self.persist_settings();
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
@@ -666,24 +703,15 @@ impl AnyVideoApp {
         });
     }
 
-    fn spawn_update_download(&mut self, ctx: &egui::Context) {
-        let Some(release) = self.update_release.clone() else {
-            return;
-        };
+    /// 后台限速下载新版本（自动触发，不要求当前没有视频下载任务）
+    fn start_update_download(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
         if matches!(
             self.update_phase,
-            UpdatePhase::Checking | UpdatePhase::Downloading
+            UpdatePhase::Downloading | UpdatePhase::Downloaded
         ) {
             return;
         }
-        let active = self.store.lock().map(|s| s.active_count()).unwrap_or(0);
-        if active > 0 {
-            self.toast(
-                format!("有 {active} 个下载任务正在进行，请等待完成或取消后再更新"),
-                NoticeKind::Error,
-            );
-            return;
-        }
+        self.update_release = Some(release.clone());
         self.update_phase = UpdatePhase::Downloading;
         self.update_error = None;
         self.update_progress = (0, None);
@@ -695,10 +723,40 @@ impl AnyVideoApp {
                 let _ = tx.send(Event::UpdateDownloadProgress { done, total });
                 ctx2.request_repaint();
             })
-            .map(|_| ());
+            .map(|_| release);
             let _ = tx.send(Event::UpdateDownloaded { result });
             ctx2.request_repaint();
         });
+    }
+
+    /// 用户请求立即重启更新：有进行中的下载任务时弹出二次确认
+    fn request_update_restart(&mut self) {
+        let active = self.store.lock().map(|s| s.active_count()).unwrap_or(0);
+        if active > 0 {
+            self.update_dialog_open = true;
+            self.update_restart_confirm = true;
+            return;
+        }
+        self.perform_update_restart();
+    }
+
+    /// 启动外部脚本完成自替换并退出当前进程
+    fn perform_update_restart(&mut self) {
+        match update_mod::launch_installer() {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                self.update_error = Some(e.clone());
+                self.update_restart_confirm = false;
+                self.toast(format!("启动更新失败：{e}"), NoticeKind::Error);
+            }
+        }
+    }
+
+    /// 用户把重启提醒推迟到 24 小时后
+    fn snooze_update_reminder(&mut self) {
+        self.update_dialog_open = false;
+        self.update_restart_confirm = false;
+        self.update_snooze_until = now_ts() + update_mod::DAILY_CHECK_SECS;
     }
 
     // ====================== 事件处理 ======================
@@ -846,17 +904,18 @@ impl AnyVideoApp {
                 },
                 Event::UpdateCheck { silent, result } => match result {
                     Ok(rel) => {
+                        // 只有成功拿到 Release 结果才记入每日检查间隔；失败不占次数
+                        self.settings.last_update_check = now_ts();
+                        self.settings.last_update_attempt = self.settings.last_update_check;
+                        self.persist_settings();
                         if version::is_newer_available(version::BUILD_VERSION, &rel.version) {
-                            self.update_phase = UpdatePhase::Available;
                             self.update_error = None;
                             self.update_release = Some(rel.clone());
                             self.toast(
-                                format!(
-                                    "发现新版本 v{}，请到「设置 → 软件更新」更新",
-                                    rel.version
-                                ),
+                                format!("发现新版本 v{}，已在后台下载更新", rel.version),
                                 NoticeKind::Info,
                             );
+                            self.start_update_download(ctx, rel);
                         } else {
                             self.update_phase = UpdatePhase::UpToDate;
                             if !silent {
@@ -880,18 +939,26 @@ impl AnyVideoApp {
                     self.update_progress = (done, total);
                 }
                 Event::UpdateDownloaded { result } => match result {
-                    Ok(_) => match update_mod::launch_installer() {
-                        Ok(()) => std::process::exit(0),
-                        Err(e) => {
-                            self.update_phase = UpdatePhase::Available;
-                            self.update_error = Some(e.clone());
-                            self.toast(format!("安装更新失败：{e}"), NoticeKind::Error);
-                        }
-                    },
+                    Ok(rel) => {
+                        self.settings.pending_update_version = rel.version.clone();
+                        self.settings.last_update_check = now_ts();
+                        self.settings.last_update_attempt = self.settings.last_update_check;
+                        self.persist_settings();
+                        self.update_release = Some(rel);
+                        self.update_phase = UpdatePhase::Downloaded;
+                        self.update_error = None;
+                        self.update_dialog_open = true;
+                        self.update_snooze_until = 0;
+                        self.update_restart_confirm = false;
+                    }
                     Err(e) => {
-                        self.update_phase = UpdatePhase::Available;
-                        self.update_error = Some(e.clone());
-                        self.toast(e, NoticeKind::Error);
+                        // 下载失败不打扰，清掉成功检查时间，30 分钟后重新检查并自动重试
+                        let now = now_ts();
+                        self.settings.last_update_check = 0;
+                        self.settings.last_update_attempt = now;
+                        self.persist_settings();
+                        self.update_phase = UpdatePhase::Failed(e);
+                        self.update_restart_confirm = false;
                     }
                 },
             }
@@ -2727,7 +2794,7 @@ impl AnyVideoApp {
         ui.spacing_mut().item_spacing.y = 8.0;
         let mut changed = false;
         let mut check_update = false;
-        let mut install_update = false;
+        let mut restart_update = false;
         let mut recheck = false;
         let mut reinit = false;
         let mut update = false;
@@ -3246,22 +3313,26 @@ impl AnyVideoApp {
                                 .color(SUCCESS),
                         );
                     }
-                    UpdatePhase::Available => {
-                        if let Some(rel) = &self.update_release {
-                            ui.label(
-                                RichText::new(format!("发现新版本 v{}", rel.version))
-                                    .size(FS_BODY)
-                                    .color(ACCENT),
-                            );
-                        }
-                    }
                     UpdatePhase::Downloading => {
                         ui.spinner();
-                        ui.label(RichText::new("正在下载新版本…").size(FS_BODY).color(WARN));
+                        ui.label(
+                            RichText::new("正在后台下载新版本…")
+                                .size(FS_BODY)
+                                .color(WARN),
+                        );
+                    }
+                    UpdatePhase::Downloaded => {
+                        let ver = self.settings.pending_update_version.trim();
+                        let text = if ver.is_empty() {
+                            "新版本已下载完成，等待重启".to_string()
+                        } else {
+                            format!("新版本 v{ver} 已下载完成，等待重启")
+                        };
+                        ui.label(RichText::new(text).size(FS_BODY).color(SUCCESS));
                     }
                     UpdatePhase::Failed(e) => {
                         ui.label(
-                            RichText::new(format!("检查失败：{e}"))
+                            RichText::new(format!("更新失败：{e}"))
                                 .size(FS_BODY)
                                 .color(DANGER),
                         );
@@ -3269,17 +3340,14 @@ impl AnyVideoApp {
                 }
             });
 
-            if update_phase == UpdatePhase::Available {
+            if update_phase == UpdatePhase::Downloaded {
+                if let Some(err) = &self.update_error {
+                    ui.add_space(SP_1);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).size(FS_BODY).color(DANGER)).wrap(),
+                    );
+                }
                 if let Some(rel) = self.update_release.clone() {
-                    if let Some(err) = &self.update_error {
-                        ui.add_space(SP_1);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(err).size(FS_BODY).color(DANGER),
-                            )
-                            .wrap(),
-                        );
-                    }
                     if !rel.notes.trim().is_empty() {
                         ui.add_space(SP_2);
                         egui::Frame::new()
@@ -3303,19 +3371,19 @@ impl AnyVideoApp {
                                     });
                             });
                     }
-                    ui.add_space(SP_2);
-                    ui.horizontal(|ui| {
-                        if theme::primary_button(
-                            ui,
-                            &format!("下载并安装 v{}", rel.version),
-                            true,
-                        )
-                        .clicked()
-                        {
-                            install_update = true;
-                        }
-                    });
                 }
+                ui.add_space(SP_2);
+                ui.horizontal(|ui| {
+                    if theme::primary_button(ui, "立即重启更新", true).clicked() {
+                        restart_update = true;
+                    }
+                });
+                ui.add_space(SP_1);
+                ui.label(
+                    RichText::new("暂不重启可继续使用；关闭后下次启动或满 24 小时会再次提醒。")
+                        .size(FS_CAPTION)
+                        .color(FAINT),
+                );
             } else if update_phase == UpdatePhase::Downloading {
                 if let Some(rel) = &self.update_release {
                     let (done, total) = self.update_progress;
@@ -3330,12 +3398,16 @@ impl AnyVideoApp {
                         .unwrap_or(0.0);
                     let detail = match total {
                         Some(t) => format!(
-                            "正在下载 v{}：{} / {}",
+                            "正在后台下载 v{}：{} / {}",
                             rel.version,
                             human_bytes(done as f64),
                             human_bytes(t as f64)
                         ),
-                        None => format!("正在下载 v{}：{}", rel.version, human_bytes(done as f64)),
+                        None => format!(
+                            "正在后台下载 v{}：{}",
+                            rel.version,
+                            human_bytes(done as f64)
+                        ),
                     };
                     ui.add_space(SP_2);
                     ui.label(RichText::new(detail).size(FS_BODY).color(WARN));
@@ -3353,7 +3425,7 @@ impl AnyVideoApp {
                     );
                     ui.add_space(SP_1);
                     ui.label(
-                        RichText::new("下载完成后会自动退出、替换 AnyVideo.exe 并重新启动。")
+                        RichText::new("限速下载不会影响正常使用，下载完成后会弹窗提醒重启。")
                             .size(FS_CAPTION)
                             .color(FAINT),
                     );
@@ -3362,20 +3434,15 @@ impl AnyVideoApp {
 
             ui.add_space(SP_2);
             ui.horizontal(|ui| {
-                if theme::secondary_button(ui, "检查更新", !update_busy).clicked() {
+                let can_check = !update_busy && update_phase != UpdatePhase::Downloaded;
+                if theme::secondary_button(ui, "检查更新", can_check).clicked() {
                     check_update = true;
                 }
-                let mut auto = self.settings.auto_check_update;
-                let resp = ui.add(egui::Checkbox::new(
-                    &mut auto,
-                    RichText::new("启动时自动检查更新（每天最多一次）")
+                ui.label(
+                    RichText::new("自动检查并后台下载新版本（每天最多检查一次），下载完成后提醒重启")
                         .size(FS_BODY)
                         .color(MUTED),
-                ));
-                if resp.changed() {
-                    self.settings.auto_check_update = auto;
-                    changed = true;
-                }
+                );
             });
                                 }
                                 // 关于
@@ -3430,8 +3497,8 @@ impl AnyVideoApp {
         if check_update {
             self.spawn_update_check(ctx, false);
         }
-        if install_update {
-            self.spawn_update_download(ctx);
+        if restart_update {
+            self.request_update_restart();
         }
         if recheck {
             self.spawn_session_check(ctx);
@@ -3502,11 +3569,118 @@ impl AnyVideoApp {
                 });
             });
     }
+
+    /// 下载完成后的重启提醒弹窗；有进行中的下载任务时点击立即重启先二次确认
+    fn show_update_restart_dialog(&mut self, ctx: &egui::Context) {
+        enum DialogAction {
+            None,
+            Restart,
+            Snooze,
+            CancelConfirm,
+        }
+        let version_text = if self.settings.pending_update_version.trim().is_empty() {
+            self.update_release
+                .as_ref()
+                .map(|r| r.version.clone())
+                .unwrap_or_default()
+        } else {
+            self.settings.pending_update_version.clone()
+        };
+        let active = self.store.lock().map(|s| s.active_count()).unwrap_or(0);
+        let confirm = self.update_restart_confirm && active > 0;
+        let mut action = DialogAction::None;
+
+        let frame = egui::Frame::new()
+            .fill(theme::CARD)
+            .stroke(Stroke::new(1.0_f32, theme::CARD_BORDER))
+            .corner_radius(CornerRadius::same(R_CARD))
+            .inner_margin(Margin::same(22));
+        egui::Modal::new(egui::Id::new("update_restart_modal"))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.label(
+                    RichText::new("新版本已下载完成")
+                        .font(bold(FS_TITLE))
+                        .color(Color32::WHITE),
+                );
+                ui.add_space(SP_2);
+                let body = if version_text.is_empty() {
+                    "新版本已在后台下载完成，重启后将自动替换并生效。".to_string()
+                } else {
+                    format!("新版本 v{version_text} 已在后台下载完成，重启后将自动替换并生效。")
+                };
+                ui.add(egui::Label::new(RichText::new(body).size(FS_BODY).color(SUBTEXT)).wrap());
+                if confirm {
+                    ui.add_space(SP_2);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "当前还有 {active} 个下载任务未完成，立即重启会中断这些任务。"
+                            ))
+                            .size(FS_BODY)
+                            .color(WARN_TEXT),
+                        )
+                        .wrap(),
+                    );
+                }
+                if let Some(err) = &self.update_error {
+                    ui.add_space(SP_2);
+                    ui.add(
+                        egui::Label::new(RichText::new(err).size(FS_BODY).color(DANGER)).wrap(),
+                    );
+                }
+                ui.add_space(SP_4);
+                ui.horizontal(|ui| {
+                    if confirm {
+                        if theme::primary_button(ui, "仍然重启", true).clicked() {
+                            action = DialogAction::Restart;
+                        }
+                        if theme::secondary_button(ui, "取消", true).clicked() {
+                            action = DialogAction::CancelConfirm;
+                        }
+                    } else {
+                        if theme::primary_button(ui, "立即重启更新", true).clicked() {
+                            action = DialogAction::Restart;
+                        }
+                        if theme::secondary_button(ui, "稍后提醒", true).clicked() {
+                            action = DialogAction::Snooze;
+                        }
+                    }
+                });
+            });
+
+        match action {
+            DialogAction::None => {}
+            DialogAction::Restart => {
+                if confirm {
+                    // 二次确认通过，直接重启
+                    self.perform_update_restart();
+                } else {
+                    self.request_update_restart();
+                }
+            }
+            DialogAction::Snooze => self.snooze_update_reminder(),
+            DialogAction::CancelConfirm => self.update_restart_confirm = false,
+        }
+    }
 }
 
 impl eframe::App for AnyVideoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events(ctx);
+        if self.auto_update_enabled {
+            // 运行期间定时检查：程序连续开着跨天也能触发每日检查
+            self.maybe_auto_check_update(ctx);
+            // 下载完成后弹窗提醒重启；点“稍后提醒”后满 24 小时或下次启动再提醒
+            if self.update_phase == UpdatePhase::Downloaded
+                && !self.update_dialog_open
+                && now_ts() >= self.update_snooze_until
+            {
+                self.update_dialog_open = true;
+                self.update_restart_confirm = false;
+            }
+        }
         // 1. URL 输入框出现 B 站链接且未粘贴 Cookie 时，防抖后遍历本机浏览器探测可用登录态
         let (urls_now, _) = split_url_lines(&self.url_input);
         let bili_url = urls_now
@@ -3615,6 +3789,14 @@ impl eframe::App for AnyVideoApp {
                 });
             ctx.request_repaint_after(Duration::from_millis(if animating { 16 } else { 200 }));
         }
+        if self.auto_update_enabled
+            && self.update_dialog_open
+            && self.update_phase == UpdatePhase::Downloaded
+        {
+            self.show_update_restart_dialog(ctx);
+        }
+        // 低频唤醒主循环，保证跨天自动检查与“稍后提醒”到点重弹
+        ctx.request_repaint_after(Duration::from_secs(60));
         #[cfg(debug_assertions)]
         self.snapshot_tick(ctx);
     }

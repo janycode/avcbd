@@ -1,0 +1,3 @@
+# 0012 Release 结果推送企业微信通知
+
+在 `.github/workflows/release.yml` 的 `release` job 末尾增加“企业微信通知发布成功”（`if: success()`）与“企业微信通知发布失败”（`if: failure()`）两步，调用 `.github/scripts/notify_qywx.ps1` 向仓库 Secret `QYWX_WEBHOOK_URL` 对应的企业微信群机器人 Webhook 发送 `text` 纯文本消息：成功消息包含项目、分支、版本 tag、Release 页面链接、提交记录与运行日志链接，失败消息包含项目、分支、提交记录与运行日志链接；提交记录沿用 `· 提交主题 (作者)` 格式，`push` 取 `before..sha` 区间且最多列 10 条（超出注明总数），`workflow_dispatch` 或 `before` 为全零时回退为最近 1 条提交。通知步骤放在同一个 job 而不是独立 job，沿用参考项目 help-memory-system 的构建通知写法并省去额外 runner，代价是 runner 级异常或手动取消时无法通知。因运行器是 `windows-latest`，脚本使用 PowerShell 原生 `Invoke-RestMethod` 发送 UTF-8 JSON，不依赖 `jq` 与 `curl`。`QYWX_WEBHOOK_URL` 未配置时跳过通知；发送异常或企业微信返回非 0 `errcode` 只打印警告，不改变 Release 的最终结论。
