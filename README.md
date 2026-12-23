@@ -14,6 +14,20 @@
 
 > 上图：粘贴 B 站视频链接 `https://www.bilibili.com/video/BV1VxU8zmEXE/` 并解析后的主界面——顶栏显示正在下载 pill 与 B 站登录态 pill（「B站 · 年度大会员」，用户名悬停可见）以及分段式「下载 / 设置」切换，引擎就绪后版本号收进设置页不再常驻顶栏；链接卡下方即时显示“网站 / 登录态 / 会员”状态 pill；预览卡含等比缩放不变形的封面、标题与元数据、「清晰度」下拉与「默认最高画质」pill、已选档位一行摘要；其余联动参数、两行绿色解析摘要与流明细收进默认收起的「高级参数与解析详情」折叠区，登录字段提示收进「登录凭据说明」折叠区；底部为「一键下载」「复制迅雷链接」「用迅雷打开」「导出 .txt」。
 
+> 说明：上方为界面美化前的旧截图，最新 Aurora 风格效果见下方「界面设计示意图」与「实现效果图」。
+
+### 界面设计示意图
+
+![AnyVideo 界面美化设计示意图（Aurora 方向）](docs/design/anyvideo-ui-concept.png)
+
+> 上图：1440×980 主界面设计示意图（Aurora 方向：深空极光背景、玻璃卡片、渐变按钮、富清晰度下拉、底部任务面板）。规格源见 [`docs/design/anyvideo-ui-concept.html`](docs/design/anyvideo-ui-concept.html)，100% 还原实施方案见 [`docs/design/anyvideo-ui-redesign-plan.md`](docs/design/anyvideo-ui-redesign-plan.md)。
+
+### 实现效果图
+
+![AnyVideo 界面美化实现效果](docs/design/anyvideo-ui-implemented.png)
+
+> 上图：按设计示意图实现后的主界面渲染效果（1440×980 内容区，调试夹具样例数据）。
+
 ### 界面速览
 
 | 区域 | 内容 |
